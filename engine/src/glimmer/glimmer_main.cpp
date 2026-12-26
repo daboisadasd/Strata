@@ -344,7 +344,7 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
     std::vector<ServeBatchSlot> slots(static_cast<size_t>(n_slots));
 
     std::printf("INFO engine=%s arch=muse-glimmer backend=cuda gpus=%d vocab=%d batch_slots=%d "
-                "kv_global=%s kv_swa=%s mtp=%d images=%d prefix_cache=1\n",
+                "kv_global=%s kv_swa=%s mtp=%d images=%d prefix_cache=1 cvec=%d\n",
                 kStrataGlimmerVersion,
                 gpus,
                 cfg.vocab_size,
@@ -352,7 +352,8 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                 ri.global_kv_name.empty() ? "auto" : ri.global_kv_name.c_str(),
                 ri.swa_kv_name.empty() ? "auto" : ri.swa_kv_name.c_str(),
                 ri.dflash_loaded ? 1 : 0,
-                engine.has_mmproj() ? 1 : 0);
+                engine.has_mmproj() ? 1 : 0,
+                ri.cvec_loaded ? 1 : 0);
     std::printf("READY %d stop\n", capacity);
     std::fflush(stdout);
 
@@ -476,6 +477,7 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                 double prompt_ms = 0.0;
                 int reused = 0;
                 std::string berr;
+                if (engine.has_cvec()) engine.set_cvec_enabled(r.cvec_req != 0);
                 const bool admitted = engine.batch_admit(
                     bg.slot, r.ids, r.max_new, to_sample_options(r.smp),
                     first_tok, done, prompt_ms, reused, berr);
@@ -658,6 +660,7 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
             continue;
         }
 
+        if (engine.has_cvec()) engine.set_cvec_enabled(r.cvec_req != 0);
         bool cancelled = false;
         long long produced = 0;
         bool hit_eos = false;
@@ -1532,6 +1535,10 @@ void print_usage() {
               << "                 [--draft-k 4|7|8|15] [--prefill-fp8 auto|0|1]\n"
               << "                 [--vision-mode auto|cpu|gpu] [--mmproj-ram 0|1]\n"
               << "                 [--kv-spill-dir DIR] [--fast-exp2] [--no-tc16]\n"
+              << "                 [--glp FILE[:ALPHA]] [--control-vector FILE]\n"
+              << "                 [--control-vector-scaled FILE:SCALE[,...]]\n"
+              << "                 [--control-vector-layer-range START END]\n"
+              << "                 [--cvec-mode add|project] [--cvec-dir per-layer]\n"
               << "                 [--profile-ops] [--profile]\n"
               << "                 [--ids CSV_OR_FILE] [--max-tokens N] [--temp T]\n"
               << "                 [--jobs JOBS.jsonl --jobs-out DIR]\n"
@@ -1672,6 +1679,72 @@ int main(int argc, char** argv) {
                 const std::string v = argv[++i];
                 if (!parse_tri_mode(v, opts.prefill_fp8)) {
                     std::cerr << "Unknown --prefill-fp8 value: " << v << " (expected auto, 0, or 1)\n";
+                    return 2;
+                }
+            } else if (a == "--glp" && i + 1 < argc) {
+                const std::string item = argv[++i];
+                opts.cvec_project = true;
+                GlimmerEngineOptions::CvecSpec sp{};
+                const std::size_t col = item.rfind(':');
+                float fv = 0.0f;
+                // Only split on last ':' if suffix parses as a float (preserves Windows drive letters like C:\...)
+                if (col != std::string::npos && col > 1 && parse_strict_float(item.substr(col + 1), fv)) {
+                    sp.path = item.substr(0, col);
+                    sp.scale = fv;
+                    sp.scale_explicit = true;
+                } else {
+                    sp.path = item;
+                    sp.scale_explicit = false;
+                }
+                opts.cvec_specs.push_back(std::move(sp));
+            } else if (a == "--control-vector" && i + 1 < argc) {
+                GlimmerEngineOptions::CvecSpec sp{};
+                sp.path = argv[++i];
+                sp.scale = 1.0f;
+                sp.scale_explicit = false;
+                opts.cvec_specs.push_back(std::move(sp));
+            } else if (a == "--control-vector-scaled" && i + 1 < argc) {
+                const std::string raw_list = argv[++i];
+                std::size_t pos = 0;
+                while (pos <= raw_list.size()) {
+                    const std::size_t comma = raw_list.find(',', pos);
+                    const std::string item = raw_list.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+                    if (!item.empty()) {
+                        const std::size_t col = item.rfind(':');
+                        float fv = 0.0f;
+                        if (col == std::string::npos || col <= 1 || !parse_strict_float(item.substr(col + 1), fv)) {
+                            std::cerr << "--control-vector-scaled: expected FILE:SCALE, got '" << item << "'\n";
+                            return 2;
+                        }
+                        GlimmerEngineOptions::CvecSpec sp{};
+                        sp.path = item.substr(0, col);
+                        sp.scale = fv;
+                        sp.scale_explicit = true;
+                        opts.cvec_specs.push_back(std::move(sp));
+                    }
+                    if (comma == std::string::npos) break;
+                    pos = comma + 1;
+                }
+            } else if (a == "--control-vector-layer-range" && i + 2 < argc) {
+                int s_l = 0, e_l = 0;
+                if (!parse_strict_int(argv[++i], s_l) || !parse_strict_int(argv[++i], e_l) || s_l < 0 || e_l < s_l) {
+                    std::cerr << "--control-vector-layer-range: invalid START END\n";
+                    return 2;
+                }
+                opts.cvec_layer_start = s_l;
+                opts.cvec_layer_end = e_l;
+            } else if (a == "--cvec-mode" && i + 1 < argc) {
+                const std::string m = argv[++i];
+                if (m == "project" || m == "projection") opts.cvec_project = true;
+                else if (m == "add") opts.cvec_project = false;
+                else {
+                    std::cerr << "--cvec-mode: expected add or project, got '" << m << "'\n";
+                    return 2;
+                }
+            } else if (a == "--cvec-dir" && i + 1 < argc) {
+                const std::string dm = argv[++i];
+                if (dm != "per-layer" && dm != "broadcast") {
+                    std::cerr << "--cvec-dir: expected per-layer or broadcast, got '" << dm << "'\n";
                     return 2;
                 }
             } else if (a == "--fast-exp2") {

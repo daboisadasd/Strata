@@ -1422,6 +1422,197 @@ struct GlimmerEngine::Impl {
     NcImageCache image_cache;
 
     int kMaxChunk = 256;
+
+    // ---- GLP / Control-Vector post-layer steering state ----
+    bool cvec_loaded = false;
+    bool cvec_project = false;
+    bool cvec_enabled = true;
+    float cvec_alpha = 1.0f;
+    std::vector<float*> d_cvec_dirs[2];          // per-device [n_layers] device pointers (nullptr if unarmed)
+    float* d_cvec_alpha[2] = {nullptr, nullptr}; // 4-byte device scalar (0.0f when disabled, cvec_alpha when enabled)
+
+    static float f16_bits_to_f32(uint16_t h) noexcept {
+        const uint32_t s = (static_cast<uint32_t>(h & 0x8000u)) << 16;
+        uint32_t e = (h >> 10) & 0x1Fu;
+        uint32_t m = h & 0x03FFu;
+        uint32_t out = 0;
+        if (e == 0) {
+            if (m == 0) {
+                out = s;
+            } else {
+                e = 127 - 14;
+                while ((m & 0x0400u) == 0) { m <<= 1; --e; }
+                m &= 0x03FFu;
+                out = s | (e << 23) | (m << 13);
+            }
+        } else if (e == 31) {
+            out = s | 0x7F800000u | (m << 13);
+        } else {
+            out = s | ((e + (127 - 15)) << 23) | (m << 13);
+        }
+        float f = 0.0f;
+        std::memcpy(&f, &out, sizeof(f));
+        return f;
+    }
+
+    static float bf16_bits_to_f32(uint16_t b) noexcept {
+        const uint32_t u = static_cast<uint32_t>(b) << 16;
+        float f = 0.0f;
+        std::memcpy(&f, &u, sizeof(f));
+        return f;
+    }
+
+    void free_cvec_buffers() noexcept {
+        for (int d = 0; d < 2; ++d) {
+            if (!d_cvec_dirs[d].empty() || d_cvec_alpha[d] != nullptr) {
+                cudaSetDevice(d);
+                for (float* p : d_cvec_dirs[d]) {
+                    if (p != nullptr) cudaFree(p);
+                }
+                d_cvec_dirs[d].clear();
+                if (d_cvec_alpha[d] != nullptr) {
+                    cudaFree(d_cvec_alpha[d]);
+                    d_cvec_alpha[d] = nullptr;
+                }
+            }
+        }
+    }
+
+    void sync_cvec_alpha_device() {
+        if (!cvec_loaded) return;
+        const float val = cvec_enabled ? cvec_alpha : 0.0f;
+        for (int d = 0; d < model.num_gpus; ++d) {
+            if (d_cvec_alpha[d] != nullptr) {
+                GLIMMER_CUDA_CHECK(cudaSetDevice(d));
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(d_cvec_alpha[d], &val, sizeof(float), cudaMemcpyHostToDevice, ws[d].stream));
+            }
+        }
+    }
+
+    void load_cvec_ggufs() {
+        if (options.cvec_specs.empty()) return;
+        const int n_layers = model.cfg.n_layers;
+        const int H = model.cfg.n_embd;
+        cvec_project = options.cvec_project;
+
+        std::vector<std::vector<float>> acc(static_cast<size_t>(n_layers));
+        std::vector<bool> armed(static_cast<size_t>(n_layers), false);
+        float chosen_alpha = 1.0f;
+        bool alpha_set = false;
+        int loaded_files = 0;
+
+        for (const auto& spec : options.cvec_specs) {
+            auto r = GgufReader::open(spec.path, /*use_mmap=*/false);
+            const std::string meta_mode = r.has_key("glp.mode") ? r.get_str("glp.mode")
+                                        : (r.has_key("control_vector.mode") ? r.get_str("control_vector.mode") : "");
+            if (meta_mode == "project" || meta_mode == "projection") {
+                cvec_project = true;
+            }
+            float file_scale = spec.scale;
+            if (!spec.scale_explicit) {
+                if (r.has_key("glp.alpha_default")) file_scale = r.get_f32("glp.alpha_default", 1.0f);
+                else if (r.has_key("glp.alpha")) file_scale = r.get_f32("glp.alpha", 1.0f);
+                else if (r.has_key("glp.default_alpha")) file_scale = r.get_f32("glp.default_alpha", 1.0f);
+                else if (r.has_key("control_vector.alpha_default")) file_scale = r.get_f32("control_vector.alpha_default", 1.0f);
+                else if (r.has_key("control_vector.alpha")) file_scale = r.get_f32("control_vector.alpha", 1.0f);
+            }
+            if (!alpha_set) {
+                chosen_alpha = file_scale;
+                alpha_set = true;
+            }
+            int found_in_file = 0;
+            std::vector<uint8_t> raw;
+            for (int l = 0; l < n_layers; ++l) {
+                if (options.cvec_layer_start >= 0 && l < options.cvec_layer_start) continue;
+                if (options.cvec_layer_end >= 0 && l > options.cvec_layer_end) continue;
+                const std::string tname = "direction." + std::to_string(l);
+                const GgufTensorInfo* ti = r.find_tensor(tname);
+                if (!ti) continue;
+                int64_t nelem = 1;
+                for (int64_t dim : ti->dims) nelem *= dim;
+                if (nelem != H) {
+                    throw std::runtime_error(spec.path + ": tensor " + tname + " has " +
+                                             std::to_string(nelem) + " elements, expected " + std::to_string(H));
+                }
+                r.read_tensor_bytes(tname, raw);
+                std::vector<float> vec(static_cast<size_t>(H), 0.0f);
+                if (ti->qtype == 0) {
+                    std::memcpy(vec.data(), raw.data(), static_cast<size_t>(H) * sizeof(float));
+                } else if (ti->qtype == 1) {
+                    const auto* h16 = reinterpret_cast<const uint16_t*>(raw.data());
+                    for (int i = 0; i < H; ++i) vec[i] = f16_bits_to_f32(h16[i]);
+                } else if (ti->qtype == 30) {
+                    const auto* b16 = reinterpret_cast<const uint16_t*>(raw.data());
+                    for (int i = 0; i < H; ++i) vec[i] = bf16_bits_to_f32(b16[i]);
+                } else {
+                    throw std::runtime_error(spec.path + ": unsupported qtype " + std::to_string(ti->qtype) +
+                                             " for " + tname + " (expected F32/F16/BF16)");
+                }
+                if (!armed[static_cast<size_t>(l)]) {
+                    acc[static_cast<size_t>(l)].assign(static_cast<size_t>(H), 0.0f);
+                    armed[static_cast<size_t>(l)] = true;
+                }
+                const float w_mul = cvec_project ? 1.0f : file_scale;
+                for (int i = 0; i < H; ++i) {
+                    acc[static_cast<size_t>(l)][i] += vec[i] * w_mul;
+                }
+                ++found_in_file;
+            }
+            if (found_in_file == 0) {
+                throw std::runtime_error(spec.path + ": no matching direction.<layer> tensors found");
+            }
+            ++loaded_files;
+        }
+
+        cvec_alpha = cvec_project ? chosen_alpha : 1.0f;
+        int min_l = n_layers, max_l = -1, count_l = 0;
+        for (int l = 0; l < n_layers; ++l) {
+            if (!armed[static_cast<size_t>(l)]) continue;
+            if (cvec_project) {
+                double norm2 = 0.0;
+                for (float v : acc[static_cast<size_t>(l)]) norm2 += static_cast<double>(v) * static_cast<double>(v);
+                if (norm2 <= 1e-20) {
+                    armed[static_cast<size_t>(l)] = false;
+                    continue;
+                }
+                const float inv_n = static_cast<float>(1.0 / std::sqrt(norm2));
+                for (float& v : acc[static_cast<size_t>(l)]) v *= inv_n;
+            }
+            if (l < min_l) min_l = l;
+            if (l > max_l) max_l = l;
+            ++count_l;
+        }
+        if (count_l == 0) return;
+
+        for (int d = 0; d < model.num_gpus; ++d) {
+            GLIMMER_CUDA_CHECK(cudaSetDevice(d));
+            d_cvec_dirs[d].assign(static_cast<size_t>(n_layers), nullptr);
+            GLIMMER_CUDA_CHECK(cudaMalloc(&d_cvec_alpha[d], sizeof(float)));
+            const float a0 = cvec_alpha;
+            GLIMMER_CUDA_CHECK(cudaMemcpy(d_cvec_alpha[d], &a0, sizeof(float), cudaMemcpyHostToDevice));
+            for (int l = 0; l < n_layers; ++l) {
+                if (!armed[static_cast<size_t>(l)]) continue;
+                const int owner = (model.num_gpus == 2 && l >= model.split_layer) ? 1 : 0;
+                if (owner != d) continue;
+                float* dp = nullptr;
+                const size_t bytes = static_cast<size_t>(H) * sizeof(float);
+                GLIMMER_CUDA_CHECK(cudaMalloc(&dp, bytes));
+                GLIMMER_CUDA_CHECK(cudaMemcpy(dp, acc[static_cast<size_t>(l)].data(), bytes, cudaMemcpyHostToDevice));
+                d_cvec_dirs[d][static_cast<size_t>(l)] = dp;
+            }
+        }
+        cvec_loaded = true;
+        cvec_enabled = true;
+        rt_info.cvec_loaded = true;
+        rt_info.cvec_project = cvec_project;
+        rt_info.cvec_layer_count = count_l;
+        rt_info.cvec_alpha = cvec_alpha;
+        std::fprintf(stderr,
+                     "[glimmer] cvec/glp loaded: %d file(s), %d layers (L%d..L%d), mode=%s, alpha=%.4f\n",
+                     loaded_files, count_l, min_l, max_l,
+                     cvec_project ? "project" : "add",
+                     cvec_project ? cvec_alpha : chosen_alpha);
+    }
     int kv_splits_t1 = 64;
     int kv_splits_t16 = 32;
     bool use_fast_exp2 = false;
@@ -2872,6 +3063,7 @@ struct GlimmerEngine::Impl {
         rt_info.fp8_prefill_active = use_fp8_prefill;
         rt_info.paged_batch_active = paged_batch_active;
         rt_info.host_ffn_bytes = host_ffn_bytes;
+        load_cvec_ggufs();
         for (int d = 0; d < model.num_gpus; ++d) {
             rt_info.vram_bytes[d] = model.vram_bytes[d] + ws[d].alloc_bytes;
         }
@@ -2970,6 +3162,7 @@ struct GlimmerEngine::Impl {
     }
 
     ~Impl() {
+        free_cvec_buffers();
         for (int d = 0; d < model.num_gpus; ++d) {
             cudaSetDevice(d);
             if (ws[d].stream) cudaStreamSynchronize(ws[d].stream);
@@ -4959,9 +5152,28 @@ struct GlimmerEngine::Impl {
         const auto& cfg = model.cfg;
         const int H = cfg.n_embd;
 
+        const float* d_cvec = (cvec_loaded && l >= 0 &&
+                               static_cast<size_t>(l) < d_cvec_dirs[w.dev].size())
+                                  ? d_cvec_dirs[w.dev][static_cast<size_t>(l)]
+                                  : nullptr;
+
         if (!lw.host_ffn.active()) {
             run_gpu_ffn_slice(w, l, lw, T, cfg.n_ff, is_batched_decode);
-            if (emit_next_q8) {
+            if (d_cvec != nullptr) {
+                kernels::launch_residual_postnorm_cvec(
+                    w.res, w.branch, lw.post_ffw_norm.d_ptr, d_cvec, d_cvec_alpha[w.dev],
+                    T, H, cfg.post_norm_eps, cvec_project, w.stream);
+                if (emit_next_q8) {
+                    kernels::launch_rmsnorm_q8_1(
+                        w.res, next_w, w.x_norm, reinterpret_cast<kernels::Q81BlockRaw*>(w.q8_1),
+                        T, H, cfg.rms_eps, w.stream);
+                    w.q8_1_valid = true;
+                } else {
+                    kernels::launch_rmsnorm(w.res, next_w, w.x_norm, T, H, cfg.rms_eps, w.stream);
+                    w.q8_1_valid = false;
+                }
+                w.x_f16_fmt = ActBufFormat::Invalid;
+            } else if (emit_next_q8) {
                 kernels::launch_residual_rmsnorm_q8_1(
                     w.res, w.branch, lw.post_ffw_norm.d_ptr, next_w, w.x_norm,
                     reinterpret_cast<kernels::Q81BlockRaw*>(w.q8_1),
@@ -5077,7 +5289,21 @@ struct GlimmerEngine::Impl {
         } else {
             branch_ptr = w.d_y_cpu[slot];
         }
-        if (emit_next_q8) {
+        if (d_cvec != nullptr) {
+            kernels::launch_residual_postnorm_cvec(
+                w.res, branch_ptr, lw.post_ffw_norm.d_ptr, d_cvec, d_cvec_alpha[w.dev],
+                T, H, cfg.post_norm_eps, cvec_project, w.stream);
+            if (emit_next_q8) {
+                kernels::launch_rmsnorm_q8_1(
+                    w.res, next_w, w.x_norm, reinterpret_cast<kernels::Q81BlockRaw*>(w.q8_1),
+                    T, H, cfg.rms_eps, w.stream);
+                w.q8_1_valid = true;
+            } else {
+                kernels::launch_rmsnorm(w.res, next_w, w.x_norm, T, H, cfg.rms_eps, w.stream);
+                w.q8_1_valid = false;
+            }
+            w.x_f16_fmt = ActBufFormat::Invalid;
+        } else if (emit_next_q8) {
             kernels::launch_residual_rmsnorm_q8_1(
                 w.res, branch_ptr, lw.post_ffw_norm.d_ptr, next_w, w.x_norm,
                 reinterpret_cast<kernels::Q81BlockRaw*>(w.q8_1),
@@ -9234,6 +9460,18 @@ void GlimmerEngine::batch_cancel(int slot) {
 
 int GlimmerEngine::batch_active_count() const {
     return impl_->batch_active_count_impl();
+}
+
+bool GlimmerEngine::has_cvec() const {
+    return impl_->cvec_loaded;
+}
+
+void GlimmerEngine::set_cvec_enabled(bool enabled) {
+    if (!impl_->cvec_loaded) return;
+    if (impl_->cvec_enabled != enabled) {
+        impl_->cvec_enabled = enabled;
+        impl_->sync_cvec_alpha_device();
+    }
 }
 
 bool GlimmerEngine::run_batch_benchmark(const std::vector<std::vector<int32_t>>& prompts, int max_tokens,

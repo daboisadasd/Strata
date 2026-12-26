@@ -87,6 +87,15 @@ struct GlimmerEngineOptions {
     int image_cache_disk_mib = 2048;
     int image_cache_disk_days = 30;
     std::string kv_spill_dir;               // Optional NVMe directory for Tier-2 KV spill / persistent snapshots
+    struct CvecSpec {
+        std::string path;
+        float scale = 1.0f;
+        bool scale_explicit = false;
+    };
+    std::vector<CvecSpec> cvec_specs;       // --glp / --control-vector / --control-vector-scaled
+    int cvec_layer_start = -1;              // --control-vector-layer-range START END (-1 = all layers in file)
+    int cvec_layer_end = -1;
+    bool cvec_project = false;              // --cvec-mode project (true) vs add (false); --glp sets true
 };
 
 struct BatchSlotStep {
@@ -113,6 +122,10 @@ struct EngineRuntimeInfo {
     bool suffix_enabled = false;
     bool fp8_prefill_active = false;
     bool paged_batch_active = false;
+    bool cvec_loaded = false;
+    bool cvec_project = false;
+    int cvec_layer_count = 0;
+    float cvec_alpha = 0.0f;
     size_t vram_bytes[2] = {0, 0};
     size_t host_ffn_bytes = 0;
 };
@@ -215,6 +228,8 @@ public:
 
     // Number of currently active batch slots.
     int batch_active_count() const;
+    bool has_cvec() const;
+    void set_cvec_enabled(bool enabled);
 
     // Run a self-contained C1..CN multi-request benchmark (N identical or distinct prompts in parallel) and return
     // aggregate decode tok/s + per-slot generated tokens (used for C1==C64 parity & C8/C16/C32/C64 speed sweeps).

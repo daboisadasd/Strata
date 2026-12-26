@@ -313,6 +313,91 @@ inline void launch_rmsnorm(const float* x, const float* w, float* y, int T, int 
     k_rmsnorm<<<T, 256, 0, s>>>(x, w, y, n_embd, eps);
 }
 
+// Post-layer residual add (with post_ffw_norm, post_eps = 1e-8f) + GLP / control-vector steering in FP32.
+// Reads alpha from device scalar `d_alpha` so CUDA graphs support live per-request cvec=0|1 toggling.
+// project_mode == true:  h' = h - alpha * (h . dir) * dir   (GLP v3 symmetric orthogonal projection)
+// project_mode == false: h' = h + alpha * dir               (additive control vector)
+__global__ void __launch_bounds__(256) k_residual_postnorm_cvec(
+    float* __restrict__ res,
+    const float* __restrict__ branch,
+    const float* __restrict__ post_w,
+    const float* __restrict__ dir,
+    const float* __restrict__ d_alpha,
+    int n_embd,
+    float post_eps,
+    int project_mode) {
+    const int row = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    float* rr = res + static_cast<size_t>(row) * static_cast<size_t>(n_embd);
+    const float* br = branch + static_cast<size_t>(row) * static_cast<size_t>(n_embd);
+
+    __shared__ float s_warp[8];
+
+    // 1. RMS of branch (post_ffw_norm)
+    float bsum = 0.0f;
+    for (int c = tid; c < n_embd; c += 256) {
+        const float b = br[c];
+        bsum = fmaf(b, b, bsum);
+    }
+#pragma unroll
+    for (int d = 16; d > 0; d >>= 1) bsum += __shfl_xor_sync(0xffffffffu, bsum, d);
+    if (lane == 0) s_warp[warp] = bsum;
+    __syncthreads();
+    if (warp == 0) {
+        float tot = (lane < 8) ? s_warp[lane] : 0.0f;
+#pragma unroll
+        for (int d = 4; d > 0; d >>= 1) tot += __shfl_xor_sync(0xffffffffu, tot, d);
+        if (lane == 0) s_warp[0] = rsqrtf(tot / static_cast<float>(n_embd) + post_eps);
+    }
+    __syncthreads();
+    const float binv = s_warp[0];
+    const float alpha = (d_alpha != nullptr) ? d_alpha[0] : 0.0f;
+
+    if (project_mode) {
+        // 2. Residual add + accumulate dot(h, dir) in FP32
+        float dot = 0.0f;
+        for (int c = tid; c < n_embd; c += 256) {
+            const float u = rr[c] + br[c] * binv * __ldg(post_w + c);
+            rr[c] = u;
+            dot = fmaf(u, __ldg(dir + c), dot);
+        }
+#pragma unroll
+        for (int d = 16; d > 0; d >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, d);
+        if (lane == 0) s_warp[warp] = dot;
+        __syncthreads();
+        if (warp == 0) {
+            float tot = (lane < 8) ? s_warp[lane] : 0.0f;
+#pragma unroll
+            for (int d = 4; d > 0; d >>= 1) tot += __shfl_xor_sync(0xffffffffu, tot, d);
+            if (lane == 0) s_warp[0] = tot;
+        }
+        __syncthreads();
+        const float coeff = alpha * s_warp[0];
+        if (coeff != 0.0f) {
+            for (int c = tid; c < n_embd; c += 256) {
+                rr[c] = fmaf(-coeff, __ldg(dir + c), rr[c]);
+            }
+        }
+    } else {
+        for (int c = tid; c < n_embd; c += 256) {
+            const float u = rr[c] + br[c] * binv * __ldg(post_w + c);
+            rr[c] = fmaf(alpha, __ldg(dir + c), u);
+        }
+    }
+}
+
+inline void launch_residual_postnorm_cvec(
+    float* res, const float* branch, const float* post_w,
+    const float* dir, const float* d_alpha,
+    int T, int n_embd, float post_eps, bool project_mode, cudaStream_t s) {
+    if (T <= 0 || n_embd <= 0) return;
+    k_residual_postnorm_cvec<<<static_cast<unsigned>(T), 256, 0, s>>>(
+        res, branch, post_w, dir, d_alpha, n_embd, post_eps, project_mode ? 1 : 0);
+}
+
 // Explicit two-eps launcher: post_eps (1e-8f) for post_attention_layernorm / post_feedforward_layernorm,
 // pre_eps (1e-5f) for input_layernorm / pre_feedforward_layernorm / output_norm.
 inline void launch_residual_rmsnorm(float* res, const float* branch, const float* post_w, const float* next_w,

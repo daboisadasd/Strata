@@ -206,6 +206,7 @@ struct GenCommand {
     int pos0_override = -1;
     WireSampleOptions smp;
     bool ignore_eos = false;
+    int cvec_req = -1; // -1=default(on), 0=off, 1=on
     bool cache_prompt = true;
     std::vector<std::string> images;
     std::vector<int32_t> ids;
@@ -259,6 +260,10 @@ inline bool parse_gen_command(const std::string& line, GenCommand& r, std::strin
             if (!parse_strict_int(v, r.smp.top_k)) { err = "invalid top_k"; return false; }
         } else if (k == "min_p") {
             if (!parse_strict_float(v, r.smp.min_p)) { err = "invalid min_p"; return false; }
+        } else if (k == "cvec") {
+            int iv = 0;
+            if (!parse_strict_int(v, iv)) { err = "invalid cvec"; return false; }
+            r.cvec_req = (iv != 0) ? 1 : 0;
         } else if (k == "penalty_repeat") {
             float fv = 0.0f;
             if (!parse_strict_float(v, fv) || fv <= 0.0f) {
