@@ -49,7 +49,8 @@ enum class KvMode {
     Q5_0 = 2,
     Q4_0 = 3,
     Q4_1 = 4,   // Meta QAD-native asymmetric INT4 global KV (group 32, 320 B/layer/tok)
-    NvFp4 = 5   // Meta QAD-native Blackwell FP4 global KV (1x16 E2M1+E4M3, 288 B/layer/tok)
+    NvFp4 = 5,  // Meta QAD-native Blackwell FP4 global KV (1x16 E2M1+E4M3, 288 B/layer/tok)
+    Flat3 = 6   // Flat3-v7 Turbo-Hadamard 4K+4V Head-Major KV + FP16 hot sinks/window (264 B/layer/tok)
 };
 
 enum class VisionDeviceMode {
@@ -96,6 +97,12 @@ struct GlimmerEngineOptions {
     int cvec_layer_start = -1;              // --control-vector-layer-range START END (-1 = all layers in file)
     int cvec_layer_end = -1;
     bool cvec_project = false;              // --cvec-mode project (true) vs add (false); --glp sets true
+    // Flat3-v7 (--kv flat3) hyperparameters
+    float flat3_tau = 0.05f;                // --flat3-tau
+    int flat3_max_leaves = 16;              // --flat3-max-leaves
+    int flat3_eta = 1;                      // --flat3-eta
+    int flat3_sinks = 16;                   // --flat3-sinks: FP16 hot attention sink tokens (uses full kMaxSinks=16)
+    int flat3_window = 240;                 // --flat3-window: FP16 hot local window tokens
 };
 
 struct BatchSlotStep {

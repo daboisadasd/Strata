@@ -1504,6 +1504,7 @@ bool parse_kv_mode(const std::string& v, KvMode& out, bool swa_only) {
     if (v == "q4_0" || v == "q4" || v == "Q4_0" || v == "Q4") { out = KvMode::Q4_0; return true; }
     if (v == "q4_1" || v == "Q4_1") { out = KvMode::Q4_1; return true; }
     if (v == "nvfp4" || v == "NVFP4" || v == "fp4" || v == "FP4") { out = KvMode::NvFp4; return true; }
+    if (v == "flat3" || v == "FLAT3" || v == "flat") { out = KvMode::Flat3; return true; }
     return false;
 }
 
@@ -1528,7 +1529,8 @@ void print_usage() {
               << "  strata-glimmer --export-tokenizer MODEL.gguf DIR\n"
               << "  strata-glimmer --model MODEL.gguf [--draft DRAFT.gguf] [--mmproj PATH]\n"
               << "                 [--gpus 1|2] [--capacity|--ctx N] [--split-layer N]\n"
-              << "                 [--kv auto|fp16|q8_0|q5_0|q4_0|q4_1|nvfp4]\n"
+              << "                 [--kv auto|fp16|q8_0|q5_0|q4_0|q4_1|nvfp4|flat3]\n"
+              << "                 [--flat3-sinks N] [--flat3-window N]\n"
               << "                 [--kv-swa auto|fp16|q8_0] [--elastic 0|1] [--kv-init N]\n"
               << "                 [--parallel|--batch N] [--prefill-chunk N]\n"
               << "                 [--host-selector auto|0|1] [--cpu-ffn auto|N] [--suffix auto|0|1]\n"
@@ -1618,7 +1620,7 @@ int main(int argc, char** argv) {
                     const std::string v = argv[++i];
                     if (!parse_kv_mode(v, opts.kv_mode, false)) {
                         std::cerr << "Unknown --kv value: " << v
-                                  << " (expected auto, fp16, q8_0, q5_0, q4_0, q4_1, or nvfp4)\n";
+                                  << " (expected auto, fp16, q8_0, q5_0, q4_0, q4_1, nvfp4, or flat3)\n";
                         return 2;
                     }
                 } else {
@@ -1636,6 +1638,16 @@ int main(int argc, char** argv) {
                 opts.elastic = (v == "1" || v == "on" || v == "true");
             } else if (a == "--kv-init" && i + 1 < argc) {
                 opts.kv_init_tokens = std::max(256, std::stoi(argv[++i]));
+            } else if (a == "--flat3-tau" && i + 1 < argc) {
+                opts.flat3_tau = std::stof(argv[++i]);
+            } else if (a == "--flat3-max-leaves" && i + 1 < argc) {
+                opts.flat3_max_leaves = std::max(1, std::stoi(argv[++i]));
+            } else if (a == "--flat3-eta" && i + 1 < argc) {
+                opts.flat3_eta = std::stoi(argv[++i]) != 0 ? 1 : 0;
+            } else if (a == "--flat3-sinks" && i + 1 < argc) {
+                opts.flat3_sinks = std::max(0, std::stoi(argv[++i]));
+            } else if (a == "--flat3-window" && i + 1 < argc) {
+                opts.flat3_window = std::max(0, std::stoi(argv[++i]));
             } else if ((a == "--parallel" || a == "--batch") && i + 1 < argc) {
                 opts.parallel_slots = std::stoi(argv[++i]);
                 if (opts.parallel_slots < 1 || opts.parallel_slots > 64) {

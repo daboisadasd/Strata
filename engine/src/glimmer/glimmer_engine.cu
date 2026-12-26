@@ -21,6 +21,7 @@
 #include "glimmer_dp4a_t16.cuh"
 #include "glimmer_engine.hpp"
 #include "glimmer_flash_attn_tc.cuh"
+#include "glimmer_flat3.cuh"
 #include "glimmer_fp4_tc.cuh"
 #include "glimmer_host_pool.hpp"
 #include "glimmer_iq_repack.cuh"
@@ -403,6 +404,7 @@ inline GlimmerKvFormat kv_mode_to_planner_fmt(KvMode m) noexcept {
         case KvMode::Q4_0:  return GlimmerKvFormat::Q4_0;
         case KvMode::Q4_1:  return GlimmerKvFormat::Q4_1;
         case KvMode::NvFp4: return GlimmerKvFormat::Nvfp4;
+        case KvMode::Flat3: return GlimmerKvFormat::Flat3;
         default:            return GlimmerKvFormat::Auto;
     }
 }
@@ -415,6 +417,7 @@ inline KvMode planner_fmt_to_kv_mode(GlimmerKvFormat f) noexcept {
         case GlimmerKvFormat::Q4_0:  return KvMode::Q4_0;
         case GlimmerKvFormat::Q4_1:  return KvMode::Q4_1;
         case GlimmerKvFormat::Nvfp4: return KvMode::NvFp4;
+        case GlimmerKvFormat::Flat3: return KvMode::Flat3;
         default:                     return KvMode::Fp16;
     }
 }
@@ -439,6 +442,7 @@ inline const char* kv_mode_name(KvMode m) noexcept {
         case KvMode::Q4_0:  return "q4_0";
         case KvMode::Q4_1:  return "q4_1";
         case KvMode::NvFp4: return "nvfp4";
+        case KvMode::Flat3: return "flat3";
         default:            return "auto";
     }
 }
@@ -1158,6 +1162,7 @@ struct DeviceWorkspace {
     std::vector<int8_t*> cache_v8;
     std::vector<VmmBuffer> vmm_k;
     std::vector<VmmBuffer> vmm_v;
+    std::vector<flat3::Flat3LayerView> flat3_layers;
 
     // Paged batching KV pools (single GPU, when paged_batch_active)
     std::vector<void*> batch_swa_k;      // [n_layers] non-null for SWA layers: [parallel_slots * batch_swa_cap]
@@ -1410,6 +1415,7 @@ struct GlimmerEngine::Impl {
     int parallel_slots = 1;
     KvMode global_kv_mode = KvMode::Fp16;
     KvMode swa_kv_mode = KvMode::Fp16;
+    flat3::Flat3Params flat3_params;
     kernels::KvCacheFmt global_kv_fmt = kernels::KvCacheFmt::Fp16;
     kernels::KvCacheFmt swa_kv_fmt = kernels::KvCacheFmt::Fp16;
     bool elastic = false;
@@ -2126,6 +2132,16 @@ struct GlimmerEngine::Impl {
             global_kv_mode = planner_fmt_to_kv_mode(plan.global_kv_format);
         }
         global_kv_fmt = kv_mode_to_kernel_fmt(global_kv_mode);
+        flat3_params.tau = opts.flat3_tau;
+        flat3_params.max_leaf_expansions = std::max(1, opts.flat3_max_leaves);
+        flat3_params.eta = (opts.flat3_eta != 0) ? 1 : 0;
+        flat3_params.sink_tokens = std::clamp(opts.flat3_sinks, 0, flat3::kMaxSinks);
+        flat3_params.local_window = std::max(0, opts.flat3_window);
+        if (global_kv_mode == KvMode::Flat3) {
+            elastic = false;
+            std::fprintf(stderr, "[glimmer] flat3-v7 TurboHad Warp-TC+VSkip config: 4K+4V Head-Major (264 B/layer/tok + 3MB FP16 win=%d) sinks=%d\n",
+                         flat3_params.local_window, flat3_params.sink_tokens);
+        }
 
         if (opts.swa_kv_mode != KvMode::Auto) {
             swa_kv_mode = opts.swa_kv_mode;
@@ -2148,6 +2164,9 @@ struct GlimmerEngine::Impl {
             if (parallel_slots == 1 && tight_vram && plan.total_cpu_ffn_bytes > 0 && kMaxChunk > 128) {
                 kMaxChunk = 128; // Saves ~180 MiB activation scratch on 12 GB spilled cards
             }
+        }
+        if (global_kv_mode == KvMode::Flat3 && opts.prefill_chunk == 0) {
+            kMaxChunk = std::min(kMaxChunk, 1024);
         }
         kMaxChunk = std::min(kMaxChunk, std::max(64, max_ctx));
         if (kMaxChunk < parallel_slots) kMaxChunk = std::max(64, batch_bucket(parallel_slots));
@@ -2609,6 +2628,17 @@ struct GlimmerEngine::Impl {
                     }
                 }
             }
+            if (global_kv_mode == KvMode::Flat3) {
+                const size_t need_stage = 2u * static_cast<size_t>(max_ctx) *
+                                          static_cast<size_t>(cfg.n_kv) * static_cast<size_t>(cfg.head_dim) *
+                                          sizeof(__half);
+                size_t free_f3 = 0, total_f3 = 0;
+                if (need_stage > w.tile_deq_pool_bytes && need_stage <= 320ull * kMiB &&
+                    cudaMemGetInfo(&free_f3, &total_f3) == cudaSuccess &&
+                    free_f3 >= need_stage + 1024ull * kMiB) {
+                    w.tile_deq_pool_bytes = (need_stage + (16ull * kMiB - 1ull)) & ~(16ull * kMiB - 1ull);
+                }
+            }
             w.tile_deq_panel_bytes = w.tile_deq_pool_bytes / 2u;
             w.tile_deq_buf = w.alloc<uint8_t>(w.tile_deq_pool_bytes);
             if ((mxfp8::available(w.sm_major, w.sm_minor) || nvfp4lt::available(w.sm_major, w.sm_minor)) &&
@@ -2877,6 +2907,9 @@ struct GlimmerEngine::Impl {
                 w.cache_v8.resize(static_cast<size_t>(cfg.n_layers), nullptr);
                 w.vmm_k.resize(static_cast<size_t>(cfg.n_layers));
                 w.vmm_v.resize(static_cast<size_t>(cfg.n_layers));
+                if (global_kv_mode == KvMode::Flat3) {
+                    w.flat3_layers.resize(static_cast<size_t>(cfg.n_layers));
+                }
 
                 for (int l = 0; l < cfg.n_layers; ++l) {
                     if (model.layers[l].device != d) continue;
@@ -2887,7 +2920,22 @@ struct GlimmerEngine::Impl {
                     const size_t rb = is_full ? global_row_bytes : swa_row_bytes;
                     const int cap = is_full ? max_ctx : target_swa_alloc_cap;
                     const size_t total_bytes = static_cast<size_t>(cap) * rb;
-                    if (spill_to_host) {
+                    if (lkv == KvMode::Flat3) {
+                        auto& fv = w.flat3_layers[static_cast<size_t>(l)];
+                        fv.n_kv = cfg.n_kv;
+                        fv.max_ctx = cap;
+                        const size_t sink_elems = static_cast<size_t>(flat3::kMaxSinks) * cfg.n_kv * flat3::kHeadDim;
+                        const size_t total_slots = static_cast<size_t>(cap) * cfg.n_kv;
+                        fv.hot_sinks_k = w.alloc<__half>(sink_elems);
+                        fv.hot_sinks_v = w.alloc<__half>(sink_elems);
+                        const size_t win_elems = static_cast<size_t>(flat3::kHotWinCap) * cfg.n_kv * flat3::kHeadDim;
+                        fv.hot_win_k = w.alloc<__half>(win_elems);
+                        fv.hot_win_v = w.alloc<__half>(win_elems);
+                        fv.k_q = w.alloc<flat3::K4Row>(total_slots);
+                        fv.k_sig = w.alloc<__half>(total_slots);
+                        fv.v_q = w.alloc<flat3::V4Row>(total_slots);
+                        fv.v_sig = w.alloc<__half>(total_slots);
+                    } else if (spill_to_host) {
                         void* pk = w.alloc_host_mapped_kv<uint8_t>(total_bytes, host_kv_pin_rem);
                         void* pv = w.alloc_host_mapped_kv<uint8_t>(total_bytes, host_kv_pin_rem);
                         if (!pk || !pv) {
@@ -5327,6 +5375,14 @@ struct GlimmerEngine::Impl {
                             int T, bool use_rope, int kv_cap, KvMode lkv, kernels::KvCacheFmt lfmt,
                             bool kv_stacked) {
         const auto& cfg = model.cfg;
+        if (lkv == KvMode::Flat3) {
+            flat3::launch_write_and_quant(
+                nullptr, w.k, kv_stacked ? nullptr : w.v, lw.q_norm.d_ptr, lw.k_norm.d_ptr,
+                w.flat3_layers[static_cast<size_t>(l)], w.d_pos, T,
+                cfg.n_head, cfg.n_kv, cfg.head_dim,
+                cfg.rms_eps, cfg.rope_base, use_rope, kv_stacked, flat3_params, w.stream);
+            return;
+        }
         void* ck_ptr = (lkv == KvMode::Fp16) ? static_cast<void*>(w.cache_k[l]) : static_cast<void*>(w.cache_k8[l]);
         void* cv_ptr = (lkv == KvMode::Fp16) ? static_cast<void*>(w.cache_v[l]) : static_cast<void*>(w.cache_v8[l]);
         if (kv_stacked) {
@@ -5383,6 +5439,53 @@ struct GlimmerEngine::Impl {
                             int T, bool use_rope, int sw_win, int kv_cap,
                             KvMode lkv, kernels::KvCacheFmt lfmt, bool kv_stacked, float attn_scale) {
         const auto& cfg = model.cfg;
+        if (lkv == KvMode::Flat3) {
+            const auto& fv = w.flat3_layers[static_cast<size_t>(l)];
+            flat3::launch_write_and_quant(
+                w.q, w.k, kv_stacked ? nullptr : w.v, lw.q_norm.d_ptr, lw.k_norm.d_ptr,
+                fv, w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim,
+                cfg.rms_eps, cfg.rope_base, use_rope, kv_stacked, flat3_params, w.stream);
+            if (T > 16) {
+                const int end_tokens = std::min(max_ctx, std::max(cur_pos0 + T, T));
+                const size_t stage_half_bytes =
+                    static_cast<size_t>(end_tokens) * static_cast<size_t>(cfg.n_kv) *
+                    static_cast<size_t>(cfg.head_dim) * sizeof(__half);
+                if (w.tile_deq_buf != nullptr && w.tile_deq_pool_bytes >= 2u * stage_half_bytes &&
+                    cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128 &&
+                    fatc::available(w.sm_major, w.sm_minor)) {
+                    auto* stage_k = reinterpret_cast<__half*>(w.tile_deq_buf);
+                    auto* stage_v = reinterpret_cast<__half*>(w.tile_deq_buf + stage_half_bytes);
+                    flat3::launch_stage_fp16_rot(
+                        fv, stage_k, stage_v, w.d_pos, end_tokens, T, flat3_params, w.stream);
+                    if (fatc::launch_flash_prefill_gqa16_tc(
+                            fatc::kKvFp16, w.q, stage_k, stage_v, w.attn_out,
+                            w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim,
+                            0, end_tokens, attn_scale, w.sm_major, w.stream)) {
+                        flat3::launch_unrotate_out(w.attn_out, T, cfg.n_head, w.stream);
+                        return;
+                    }
+                }
+                const int sp_fallback = std::min(kv_splits_t16, DeviceWorkspace::kMaxKvSplits);
+                for (int off = 0; off < T; off += 16) {
+                    const int sub_T = std::min(16, T - off);
+                    const int sub_pos = cur_pos0 + off;
+                    GLIMMER_CUDA_CHECK(cudaMemcpyAsync(w.d_pos, &sub_pos, sizeof(int), cudaMemcpyHostToDevice, w.stream));
+                    flat3::launch_decode_splitk_tc(
+                        w.q + static_cast<size_t>(off) * cfg.n_head * cfg.head_dim,
+                        fv, w.kv_part_o, w.kv_part_m, w.kv_part_l,
+                        w.attn_out + static_cast<size_t>(off) * cfg.n_head * cfg.head_dim,
+                        w.d_pos, sub_T, cfg.n_head, cfg.n_kv, attn_scale, sp_fallback, flat3_params, w.stream);
+                }
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(w.d_pos, &cur_pos0, sizeof(int), cudaMemcpyHostToDevice, w.stream));
+            } else {
+                const int t1_sp = (w.sm_count > 0 && w.sm_count <= 128) ? w.sm_count : DeviceWorkspace::kMaxKvSplits;
+                const int f3_splits = (T == 1) ? t1_sp : std::min(kv_splits_t16, DeviceWorkspace::kMaxKvSplits);
+                flat3::launch_decode_splitk_tc(
+                    w.q, fv, w.kv_part_o, w.kv_part_m, w.kv_part_l,
+                    w.attn_out, w.d_pos, T, cfg.n_head, cfg.n_kv, attn_scale, f3_splits, flat3_params, w.stream);
+            }
+            return;
+        }
         void* ck_ptr = (lkv == KvMode::Fp16) ? static_cast<void*>(w.cache_k[l]) : static_cast<void*>(w.cache_k8[l]);
         void* cv_ptr = (lkv == KvMode::Fp16) ? static_cast<void*>(w.cache_v[l]) : static_cast<void*>(w.cache_v8[l]);
 
