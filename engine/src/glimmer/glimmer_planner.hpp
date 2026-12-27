@@ -274,7 +274,7 @@ inline double kv_bytes_per_token_per_layer(GlimmerKvFormat fmt) noexcept {
         case GlimmerKvFormat::Q5_0:  return (elems / 32.0) * 22.0;         // 352 B
         case GlimmerKvFormat::Q4_1:  return (elems / 32.0) * 20.0;         // 320 B
         case GlimmerKvFormat::Nvfp4: return (elems / 64.0) * 36.0;         // 288 B
-        case GlimmerKvFormat::Flat3: return 264.0;                         // 264 B (RandHad 4K+4V Head-Major)
+        case GlimmerKvFormat::Flat3: return 264.0;                         // 264 B (Centered 4.0b-2DVQ K+V, zero extra staging)
         case GlimmerKvFormat::Q4_0:  return (elems / 32.0) * 18.0;         // 288 B
         default:                     return elems * 2.0;
     }
