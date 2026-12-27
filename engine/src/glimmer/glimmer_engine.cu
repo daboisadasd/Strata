@@ -454,6 +454,7 @@ inline size_t kv_row_bytes_for_mode(KvMode m, int n_kv, int head_dim) noexcept {
         case KvMode::Q4_0:  return static_cast<size_t>(kernels::kvq_stride(n_kv, head_dim, false));
         case KvMode::Q4_1:  return static_cast<size_t>(kernels::kv_q4_1_stride(n_kv, head_dim));
         case KvMode::NvFp4: return static_cast<size_t>(kernels::kv_nvfp4_stride(n_kv, head_dim));
+        case KvMode::Flat3: return static_cast<size_t>(n_kv) * 66u;
         case KvMode::Fp16:
         default:            return static_cast<size_t>(n_kv) * static_cast<size_t>(head_dim) * sizeof(__half);
     }
@@ -1163,6 +1164,7 @@ struct DeviceWorkspace {
     std::vector<VmmBuffer> vmm_k;
     std::vector<VmmBuffer> vmm_v;
     std::vector<flat3::Flat3LayerView> flat3_layers;
+    std::vector<flat3::Flat3PagedLayerView> flat3_paged_layers;
 
     // Paged batching KV pools (single GPU, when paged_batch_active)
     std::vector<void*> batch_swa_k;      // [n_layers] non-null for SWA layers: [parallel_slots * batch_swa_cap]
@@ -2628,7 +2630,7 @@ struct GlimmerEngine::Impl {
                     }
                 }
             }
-            if (global_kv_mode == KvMode::Flat3) {
+            if (global_kv_mode == KvMode::Flat3 && !paged_batch_active) {
                 const size_t need_stage = 2u * static_cast<size_t>(max_ctx) *
                                           static_cast<size_t>(cfg.n_kv) * static_cast<size_t>(cfg.head_dim) *
                                           sizeof(__half);
@@ -2893,6 +2895,23 @@ struct GlimmerEngine::Impl {
                         }
                         w.paged_global_k[static_cast<size_t>(g)] = hk;
                         w.paged_global_v[static_cast<size_t>(g)] = hv;
+                    }
+                }
+                if (global_kv_mode == KvMode::Flat3) {
+                    flat3::ensure_flat3_v7_paged_smem_carveout();
+                    w.flat3_paged_layers.resize(static_cast<size_t>(n_global_layers));
+                    const size_t sink_elems = static_cast<size_t>(parallel_slots) * cfg.n_kv * flat3::kMaxSinks * flat3::kHeadDim;
+                    const size_t win_elems  = static_cast<size_t>(parallel_slots) * cfg.n_kv * flat3::kHotWinCap * flat3::kHeadDim;
+                    for (int g = 0; g < n_global_layers; ++g) {
+                        auto& fv = w.flat3_paged_layers[static_cast<size_t>(g)];
+                        fv.n_kv = cfg.n_kv;
+                        fv.parallel_slots = parallel_slots;
+                        fv.hot_sinks_k = w.alloc<__half>(sink_elems);
+                        fv.hot_sinks_v = w.alloc<__half>(sink_elems);
+                        fv.hot_win_k   = w.alloc<__half>(win_elems);
+                        fv.hot_win_v   = w.alloc<__half>(win_elems);
+                        fv.paged_k = reinterpret_cast<flat3::Flat3HalfPage*>(w.paged_global_k[static_cast<size_t>(g)]);
+                        fv.paged_v = reinterpret_cast<flat3::Flat3HalfPage*>(w.paged_global_v[static_cast<size_t>(g)]);
                     }
                 }
                 tiered_kv.configure(
@@ -7486,11 +7505,34 @@ struct GlimmerEngine::Impl {
                 pv + static_cast<size_t>(from_slot) * slot_stride_bytes,
                 copy_bytes, cudaMemcpyDeviceToDevice, w.stream));
         }
+        if (global_kv_mode == KvMode::Flat3 && !w.flat3_paged_layers.empty()) {
+            const size_t sink_slot_elems = static_cast<size_t>(cfg.n_kv) * flat3::kMaxSinks * flat3::kHeadDim;
+            const size_t win_slot_elems  = static_cast<size_t>(cfg.n_kv) * flat3::kHotWinCap * flat3::kHeadDim;
+            for (auto& fv : w.flat3_paged_layers) {
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                    fv.hot_sinks_k + static_cast<size_t>(to_slot) * sink_slot_elems,
+                    fv.hot_sinks_k + static_cast<size_t>(from_slot) * sink_slot_elems,
+                    sink_slot_elems * sizeof(__half), cudaMemcpyDeviceToDevice, w.stream));
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                    fv.hot_sinks_v + static_cast<size_t>(to_slot) * sink_slot_elems,
+                    fv.hot_sinks_v + static_cast<size_t>(from_slot) * sink_slot_elems,
+                    sink_slot_elems * sizeof(__half), cudaMemcpyDeviceToDevice, w.stream));
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                    fv.hot_win_k + static_cast<size_t>(to_slot) * win_slot_elems,
+                    fv.hot_win_k + static_cast<size_t>(from_slot) * win_slot_elems,
+                    win_slot_elems * sizeof(__half), cudaMemcpyDeviceToDevice, w.stream));
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                    fv.hot_win_v + static_cast<size_t>(to_slot) * win_slot_elems,
+                    fv.hot_win_v + static_cast<size_t>(from_slot) * win_slot_elems,
+                    win_slot_elems * sizeof(__half), cudaMemcpyDeviceToDevice, w.stream));
+            }
+        }
     }
 
     // Core single-GPU paged forward body used for BOTH paged prefill (T tokens of 1 slot) and batched decode (B slots).
     void forward_paged_body(int B, const int32_t* d_sids, const int32_t* d_spos,
-                            LogitMode logit_mode, bool capture_taps, bool is_batched_decode) {
+                            LogitMode logit_mode, bool capture_taps, bool is_batched_decode,
+                            int single_slot = -1, int single_pos0 = 0) {
         auto& w = ws[0];
         const auto& cfg = model.cfg;
         const int H = cfg.n_embd;
@@ -7541,11 +7583,20 @@ struct GlimmerEngine::Impl {
                                            256, 0, w.stream>>>(w.k, w.v, w.attn_out, B, kv_dim);
                     kv_buf = w.attn_out;
                 }
-                kernels::launch_qk_norm_rope_kv_stacked_paged(
-                    lfmt, nullptr, kv_buf, lw.q_norm.d_ptr, lw.k_norm.d_ptr,
-                    ck, cv, d_sids, d_spos, w.d_page_tables, max_pages_per_slot, 64,
-                    B, cfg.n_head, cfg.n_kv, cfg.head_dim,
-                    cfg.rms_eps, cfg.rope_base, is_local, swa_cap, w.stream);
+                if (!is_local && global_kv_mode == KvMode::Flat3) {
+                    flat3::launch_write_and_quant_paged(
+                        nullptr, kv_buf, lw.q_norm.d_ptr, lw.k_norm.d_ptr,
+                        w.flat3_paged_layers[static_cast<size_t>(g_idx)],
+                        d_sids, d_spos, w.d_page_tables, max_pages_per_slot,
+                        B, cfg.n_head, cfg.n_kv, cfg.head_dim,
+                        cfg.rms_eps, cfg.rope_base, /*use_rope=*/false, flat3_params, w.stream);
+                } else {
+                    kernels::launch_qk_norm_rope_kv_stacked_paged(
+                        lfmt, nullptr, kv_buf, lw.q_norm.d_ptr, lw.k_norm.d_ptr,
+                        ck, cv, d_sids, d_spos, w.d_page_tables, max_pages_per_slot, 64,
+                        B, cfg.n_head, cfg.n_kv, cfg.head_dim,
+                        cfg.rms_eps, cfg.rope_base, is_local, swa_cap, w.stream);
+                }
                 break;
             }
 
@@ -7695,6 +7746,54 @@ struct GlimmerEngine::Impl {
                 kv_buf = w.attn_out;
             }
 
+            if (!is_local && global_kv_mode == KvMode::Flat3) {
+                const auto& fv = w.flat3_paged_layers[static_cast<size_t>(g_idx)];
+                flat3::launch_write_and_quant_paged(
+                    w.q, kv_buf, lw.q_norm.d_ptr, lw.k_norm.d_ptr, fv,
+                    d_sids, d_spos, w.d_page_tables, max_pages_per_slot,
+                    B, cfg.n_head, cfg.n_kv, cfg.head_dim,
+                    cfg.rms_eps, cfg.rope_base, /*use_rope=*/false, flat3_params, w.stream);
+                bool f3_prefill_done = false;
+                if (!is_batched_decode && single_slot >= 0 && B > 16) {
+                    const int end_tokens = std::min(max_ctx, single_pos0 + B);
+                    const size_t stage_half_bytes =
+                        static_cast<size_t>(end_tokens) * static_cast<size_t>(cfg.n_kv) *
+                        static_cast<size_t>(cfg.head_dim) * sizeof(__half);
+                    if (w.tile_deq_buf != nullptr && w.tile_deq_pool_bytes >= 2u * stage_half_bytes &&
+                        cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128 &&
+                        fatc::available(w.sm_major, w.sm_minor)) {
+                        auto* stage_k = reinterpret_cast<__half*>(w.tile_deq_buf);
+                        auto* stage_v = reinterpret_cast<__half*>(w.tile_deq_buf + stage_half_bytes);
+                        const int32_t* pt_slot = w.d_page_tables + static_cast<size_t>(single_slot) * max_pages_per_slot;
+                        flat3::launch_stage_paged_fp16_rot(
+                            fv, stage_k, stage_v, pt_slot, single_slot, end_tokens, flat3_params, w.stream);
+                        if (fatc::launch_flash_prefill_gqa16_tc(
+                                fatc::kKvFp16, w.q, stage_k, stage_v, w.attn_out,
+                                d_spos, B, cfg.n_head, cfg.n_kv, cfg.head_dim,
+                                0, end_tokens, attn_scale, w.sm_major, w.stream)) {
+                            flat3::launch_unrotate_gate_out(w.attn_out, w.attn_gate, B, cfg.n_head, w.stream);
+                            f3_prefill_done = true;
+                        }
+                    }
+                }
+                if (!f3_prefill_done) {
+                    const int max_slots_cap = kMaxDraft * DeviceWorkspace::kMaxKvSplits;
+                    const int eff_win = (!is_batched_decode && B > flat3::kHotWinCap) ? 0 : flat3_params.local_window;
+                    for (int off = 0; off < B; off += 16) {
+                        const int sub_B = std::min(16, B - off);
+                        const int cap_sp = std::max(1, max_slots_cap / sub_B);
+                        const int target_sp = (w.sm_count > 0) ? ((w.sm_count + sub_B - 1) / sub_B) : DeviceWorkspace::kMaxKvSplits;
+                        const int f3_sp = std::min(cap_sp, std::min(DeviceWorkspace::kMaxKvSplits, std::max(1, target_sp)));
+                        const size_t row_off = static_cast<size_t>(off) * static_cast<size_t>(cfg.n_head) * static_cast<size_t>(cfg.head_dim);
+                        flat3::launch_paged_decode_splitk_tc(
+                            w.q + row_off, fv, w.kv_part_o, w.kv_part_m, w.kv_part_l,
+                            w.attn_gate + row_off, w.attn_out + row_off,
+                            d_sids + off, d_spos + off, w.d_page_tables, max_pages_per_slot,
+                            sub_B, cfg.n_head, cfg.n_kv, attn_scale, f3_sp,
+                            flat3_params.sink_tokens, eff_win, w.stream);
+                    }
+                }
+            } else {
             // QK-norm + RoPE + paged/per-slot-ring KV write.
             kernels::launch_qk_norm_rope_kv_stacked_paged(
                 lfmt, w.q, kv_buf, lw.q_norm.d_ptr, lw.k_norm.d_ptr,
@@ -7730,6 +7829,7 @@ struct GlimmerEngine::Impl {
                     d_sids, d_spos, w.d_page_tables, max_pages_per_slot, 64,
                     B, cfg.n_head, cfg.n_kv, cfg.head_dim,
                     sw_win, swa_cap, attn_scale, use_fast_exp2, w.stream);
+            }
             }
 
             // Output projection + post-attn residual norm (1e-8f) + FFN pre-norm (1e-5f) + fused Q8_1!
@@ -7799,7 +7899,7 @@ struct GlimmerEngine::Impl {
         h_emb_busy_dev = 0;
 
         forward_paged_body(T, w.d_prefill_slot_ids, w.d_prefill_slot_pos,
-                           logit_mode, capture_taps, /*is_batched_decode=*/false);
+                           logit_mode, capture_taps, /*is_batched_decode=*/false, slot, pos0);
         return true;
     }
 
@@ -7823,7 +7923,7 @@ struct GlimmerEngine::Impl {
             w.res, emb_f32, static_cast<size_t>(T) * static_cast<size_t>(H) * sizeof(float),
             cudaMemcpyHostToDevice, w.stream));
         forward_paged_body(T, w.d_prefill_slot_ids, w.d_prefill_slot_pos,
-                           logit_mode, capture_taps, /*is_batched_decode=*/false);
+                           logit_mode, capture_taps, /*is_batched_decode=*/false, slot, pos0);
         return true;
     }
 
