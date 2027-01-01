@@ -44,7 +44,7 @@ void nc_wide_read_rmsnorm(const float* streams, const float* d_read_param,
                           const __nv_bfloat16* norm_w, __nv_bfloat16* out,
                           int T, int H, int R, float eps, cudaStream_t stream,
                           bool prebaked = false, uint8_t* out_act_q8 = nullptr,
-                          const float* glp_dirs = nullptr, int glp_rank = 0, float glp_alpha = 1.0f);
+                          int8_t* out_xq = nullptr, float* out_xsc = nullptr);
 
 void nc_wide_write(float* streams, const __nv_bfloat16* update,
                    const __nv_bfloat16* extra_update,
@@ -120,6 +120,17 @@ void nc_bf16_linear_f32(cublasHandle_t handle,
                         float* C, int M, int N, int K, cudaStream_t stream,
                         __nv_bfloat16* sm75_scratch = nullptr);
 
+void nc_bf16_linear_dual_f32_bf16(const __nv_bfloat16* A,
+                                  const __nv_bfloat16* W0, float* C0, int N0,
+                                  const __nv_bfloat16* W1, __nv_bfloat16* C1, int N1,
+                                  int M, int K, cudaStream_t stream);
+
+void nc_bf16_linear_tri_bf16(const __nv_bfloat16* A,
+                             const __nv_bfloat16* W0, __nv_bfloat16* C0, int N0,
+                             const __nv_bfloat16* W1, __nv_bfloat16* C1, int N1,
+                             const __nv_bfloat16* W2, __nv_bfloat16* C2, int N2,
+                             int M, int K, cudaStream_t stream);
+
 // Unified dense linear weight: supports BF16, FP8-E4M3 block-32, F16, F32, Q8_0, Q3_K, Q4_K, Q5_K, Q6_K
 struct NcLinearWeight {
     NcQuantType    qtype  = NcQuantType::BF16;
@@ -194,15 +205,22 @@ void nc_gdp_recurrence(const __nv_bfloat16* q, const __nv_bfloat16* k, const __n
                        const float* A_log, const float* dt_bias,
                        float* ssm_state, __nv_bfloat16* out,
                        int T, int n_heads, int dk, int dv, int n_hh, float decay_lower_bound, cudaStream_t stream,
-                       float* ssm_hist = nullptr, bool neg_exp_a_prebaked = false, bool hh_outer = false);
+                       float* ssm_hist = nullptr, bool neg_exp_a_prebaked = false, bool hh_outer = false,
+                       bool force_block = false);
 
 // sp-mega: conv1d+SiLU + recurrence + gated o-norm of one decode token (T = 1) in one launch (bit-identical to the three launches)
+struct NcGdpRows {
+    int count = 0;
+    int input_stride = 0;
+    int slot[4]{};
+};
+
 void nc_gdp_t1_fused(const __nv_bfloat16* q_in, __nv_bfloat16* q_st, const __nv_bfloat16* q_w,
                      const __nv_bfloat16* k_in, __nv_bfloat16* k_st, const __nv_bfloat16* k_w,
                      const __nv_bfloat16* v_in, __nv_bfloat16* v_st, const __nv_bfloat16* v_w,
                      const __nv_bfloat16* decay_raw, const __nv_bfloat16* beta_raw, const float* A_log, const float* dt_bias,
                      float* ssm_state, const __nv_bfloat16* gate, const __nv_bfloat16* o_norm_w, __nv_bfloat16* out,
-                     int n_heads, float decay_lower_bound, float eps, cudaStream_t stream);
+                     int n_heads, float decay_lower_bound, float eps, cudaStream_t stream, NcGdpRows rows = {});
 
 size_t nc_gdp_wy_workspace_bytes(int max_sub_T, int n_heads);
 bool nc_gdp_wy_prefill(cublasHandle_t cublas, void* workspace, size_t workspace_bytes,
@@ -223,34 +241,33 @@ enum class NcKvType : uint8_t {
     BF16 = 0,
     Q8_0 = 1,
     Q4_0 = 2,
-    FLAT3 = 3,
+    FP8  = 3,
 };
 
 inline size_t nc_kv_row_bytes(int head_dim, NcKvType kv_type) {
     switch (kv_type) {
-        case NcKvType::FLAT3: return (size_t)(head_dim / 2); // 128 B codes/tok (4 B half2 scale in Flat3LayerState)
-        case NcKvType::Q8_0:  return (size_t)(head_dim / 32) * 34u;
-        case NcKvType::Q4_0:  return (size_t)(head_dim / 32) * 18u;
+        case NcKvType::Q8_0: return (size_t)(head_dim / 32) * 34u;
+        case NcKvType::Q4_0: return (size_t)(head_dim / 32) * 18u;
+        case NcKvType::FP8:  return (size_t)head_dim;  // E4M3 codes (plus separate 4 B/row scale plane)
         case NcKvType::BF16:
-        default:              return (size_t)head_dim * sizeof(uint16_t);
+        default:             return (size_t)head_dim * sizeof(uint16_t);
     }
 }
 
 inline const char* nc_kv_type_name(NcKvType kv_type) {
     switch (kv_type) {
-        case NcKvType::FLAT3: return "flat3";
-        case NcKvType::Q8_0:  return "q8_0";
-        case NcKvType::Q4_0:  return "q4_0";
+        case NcKvType::Q8_0: return "q8_0";
+        case NcKvType::Q4_0: return "q4_0";
+        case NcKvType::FP8:  return "fp8";
         case NcKvType::BF16:
-        default:              return "bf16";
+        default:             return "bf16";
     }
 }
 
 void nc_kv_cache_append(const __nv_bfloat16* k, const __nv_bfloat16* v,
                         void* k_cache, void* v_cache,
                         int pos_start, int T, int head_dim, cudaStream_t stream,
-                        NcKvType kv_type = NcKvType::BF16,
-                        void* flat3_state = nullptr);
+                        NcKvType kv_type = NcKvType::BF16);
 
 void nc_idx_k_cache_append(const __nv_bfloat16* k_idx, __nv_bfloat16* idx_k_cache,
                            int pos_start, int T, int idx_dim, cudaStream_t stream);
@@ -271,8 +288,7 @@ void nc_mqa_attention(const __nv_bfloat16* q,
                       cudaStream_t stream,
                       uint8_t* out_act_q8 = nullptr,
                       NcKvType kv_type = NcKvType::BF16,
-                      bool use_tc = false,
-                      const void* flat3_state = nullptr);
+                      bool use_tc = false);
 
 // ---- Latent Shortcut MoE Router & Native CUDA MXFP4 / K-Quant / Strata S_K Routed Experts ----
 void nc_moe_router_topk(const float* router_logits, const float* router_biases,
@@ -393,5 +409,6 @@ void nc_wait_flag_ge(const volatile uint32_t* d_flag_dev, uint32_t want_val, cud
 void nc_route_down_fused(const float* streams, const float* read_param, const __nv_bfloat16* norm_w, const __nv_bfloat16* Wg, const __nv_bfloat16* Wd,
                          float* router, __nv_bfloat16* latent, int NG, int ND, float eps, cudaStream_t stream);
 void nc_rmsnorm_up_fused(const __nv_bfloat16* in, const __nv_bfloat16* nw, const __nv_bfloat16* Wu, __nv_bfloat16* out, int N, float eps, cudaStream_t stream);
+void nc_rmsnorm_up_fused_m(const __nv_bfloat16* in, const __nv_bfloat16* nw, const __nv_bfloat16* Wu, __nv_bfloat16* out, int M, int N, float eps, cudaStream_t stream);
 
 }  // namespace strata::nemochonk
