@@ -23,6 +23,8 @@
 #include "ncx_peer.hpp"
 #include "ncx_vision.hpp"
 #include "nc_pdl.cuh"
+#include "ncx_glp.hpp"
+#include "ncx_flat3.cuh"
 
 #ifndef NCX_VERSION
 #define NCX_VERSION "0.2.35-ncx"
@@ -322,6 +324,7 @@ struct Dsa {
     bf16 *qn_w = nullptr, *qn_b = nullptr, *kn_w = nullptr, *kn_b = nullptr;
     void *kc = nullptr, *vc = nullptr;
     bf16 *ikc = nullptr;
+    ncx::flat3::Flat3LayerState* flat3 = nullptr;
 };
 struct Layer {
     int lid = 0, mixer = 0 /*0 none,1 gdp,2 dsa*/, ffn = 0 /*0 none,1 dense,2 moe*/, moe_slot = -1;
@@ -438,6 +441,7 @@ static bool parse_kv_type_str(const char* v, NcKvType& out) {
     if (std::strcmp(v, "bf16") == 0 || std::strcmp(v, "BF16") == 0) { out = NcKvType::BF16; return true; }
     if (std::strcmp(v, "q8") == 0 || std::strcmp(v, "q8_0") == 0 || std::strcmp(v, "Q8_0") == 0) { out = NcKvType::Q8_0; return true; }
     if (std::strcmp(v, "q4") == 0 || std::strcmp(v, "q4_0") == 0 || std::strcmp(v, "Q4_0") == 0) { out = NcKvType::Q4_0; return true; }
+    if (std::strcmp(v, "flat3") == 0 || std::strcmp(v, "FLAT3") == 0 || std::strcmp(v, "flat3-v8.2") == 0) { out = NcKvType::FLAT3; return true; }
     return false;
 }
 static NcKvType parse_kv_type() {
@@ -472,6 +476,8 @@ struct Engine {
 #if defined(STRATA_USE_HIP)
         ncx::hip_iq_dump_w2_zstat();
 #endif
+        for (auto& l : L) { if (l.dsa.flat3) { l.dsa.flat3->free_gpu(); delete l.dsa.flat3; l.dsa.flat3 = nullptr; } }
+        glp.free_gpu();
         if (arch_ready) (void)cudaDeviceSynchronize();
     }
     ncx::Pack pack;
@@ -483,6 +489,7 @@ struct Engine {
     ncx::PoolArena pool_arena;  // VMM backing for tier.d_pool when kv_elastic is on: unmaps tail hot slots to feed long-ctx KV growth
     bool kv_elastic = false;
     bool pool_elastic = false;
+    ncx::GlpTable glp;
     NcKvType kv_type = parse_kv_type();
     bool kv_pinned = (std::getenv("NCX_KV_TYPE") != nullptr && std::getenv("NCX_KV_TYPE")[0] != '\0');
     const char* kv_source = (std::getenv("NCX_KV_TYPE") != nullptr && std::getenv("NCX_KV_TYPE")[0] != '\0') ? "from NCX_KV_TYPE" : "default";
@@ -1552,7 +1559,8 @@ struct Engine {
         if (want_hist) state += (double)gdp_history_bytes((size_t)ngdp);  // zero-history compact ver_fused for single-launch gdp_commit_kernel
         state += ngdp * ((double)(DQ + DK + DV) * 3 * 2 + (double)GDP_HEADS * GDP_V * GDP_QK * 4);
         const size_t kv_rb = nc_kv_row_bytes(ATT_HD, kv_type);
-        const double kv_full_bytes = ndsa * (double)max_ctx * (double)(2 * kv_rb + (size_t)IDX_HD * 2);
+        const double flat3_extra = (kv_type == NcKvType::FLAT3) ? (double)ndsa * ((double)max_ctx * 8.0 + 2.0 * (16 + 256) * ATT_HD * 2.0 + 2.0 * ATT_HD * 4.0 + 4096.0) : 0.0;
+        const double kv_full_bytes = ndsa * (double)max_ctx * (double)(2 * kv_rb + (size_t)IDX_HD * 2) + flat3_extra;
 #if defined(STRATA_USE_HIP)
         const bool elastic_plan = elastic_kv;
 #else
@@ -1948,6 +1956,13 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
                     d.kc = kv_alloc_bytes((size_t)max_ctx * kv_rb, kv_rb, &bytes_state);
                     d.vc = kv_alloc_bytes((size_t)max_ctx * kv_rb, kv_rb, &bytes_state);
                     d.ikc = kv_alloc((size_t)max_ctx * IDX_HD, IDX_HD, &bytes_state);
+                }
+                if (kv_type == NcKvType::FLAT3) {
+                    d.flat3 = new ncx::flat3::Flat3LayerState();
+                    if (!d.flat3->init(max_ctx, &bytes_state)) {
+                        std::fprintf(stderr, "flat3: allocation failed for layer %d (max_ctx=%d)\n", l.lid, max_ctx);
+                        return false;
+                    }
                 }
             }
         }
@@ -3919,7 +3934,7 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
                 const int Tc = chunks[(size_t)c].len;
                 d_streams = d_lm_streams + (size_t)off * R * H;
                 if (l.mixer) {
-                    nc_wide_read_rmsnorm(d_streams, l.a_read, l.attn_norm, d_normed, Tc, H, R, EPS, st, pack.is_gguf, nullptr);
+                    nc_wide_read_rmsnorm(d_streams, l.a_read, l.attn_norm, d_normed, Tc, H, R, EPS, st, pack.is_gguf, nullptr, glp.layer_ptr(l.lid), glp.rank, glp.alpha);
                     if (l.mixer == 1) {
                         run_gdp(l, Tc, true);
                         capture_gdp_ckpt(l, c);
@@ -3929,7 +3944,7 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
                     qlin_write(l.mixer == 1 ? l.gdp.wo : l.dsa.wo, (bf16*)(l.mixer == 1 ? d_gdp_onorm : d_dsa_o), Tc, false, l.a_write, l.a_ret, d_mixer, nullptr);
                 }
                 if (l.ffn == 1) {
-                    nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, Tc, H, R, EPS, st, pack.is_gguf, nullptr);
+                    nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, Tc, H, R, EPS, st, pack.is_gguf, nullptr, glp.layer_ptr(l.lid), glp.rank, glp.alpha);
                     qlin(l.d_w1, d_ffn_in, Tc, d_dense_inter);
                     nc_clamped_relu2_inplace(d_dense_inter, (int64_t)Tc * 12288, CLAMP, st);
                     qlin_write(l.d_w2, d_dense_inter, Tc, false, l.f_write, l.f_ret, d_ffn_out, nullptr);
@@ -3944,12 +3959,12 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
             const int off = chunks[(size_t)c].off;
             const int Tc = chunks[(size_t)c].len;
             d_streams = d_lm_streams + (size_t)off * R * H;
-            nc_wide_read_rmsnorm(d_streams, l.sc_read, l.sc_norm, d_shortcut, Tc, H, R, EPS, st, pack.is_gguf, nullptr);
+            nc_wide_read_rmsnorm(d_streams, l.sc_read, l.sc_norm, d_shortcut, Tc, H, R, EPS, st, pack.is_gguf, nullptr, glp.layer_ptr(l.lid), glp.rank, glp.alpha);
             nc_bf16_linear_f32(cb, d_shortcut, l.gate, d_router, Tc, NEXP, H, st);
             nc_moe_router_topk(d_router, l.router_bias, d_lm_ids + (size_t)off * TOPK, d_lm_wts + (size_t)off * TOPK, Tc, NEXP, TOPK, ROUTED_SCALE, true, st);
             nc_bf16_linear(cb, d_shortcut, l.down, d_lm_latent + (size_t)off * LAT, Tc, LAT, H, st);
             if (l.mixer) {
-                nc_wide_read_rmsnorm(d_streams, l.a_read, l.attn_norm, d_normed, Tc, H, R, EPS, st, pack.is_gguf, nullptr);
+                nc_wide_read_rmsnorm(d_streams, l.a_read, l.attn_norm, d_normed, Tc, H, R, EPS, st, pack.is_gguf, nullptr, glp.layer_ptr(l.lid), glp.rank, glp.alpha);
                 if (l.mixer == 1) {
                     run_gdp(l, Tc, true);
                     capture_gdp_ckpt(l, c);
@@ -4013,7 +4028,7 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
             ncx::launch_f64_to_bf16(d_lm_zacc + (size_t)off * LAT, d_zroute, (size_t)Tc * LAT, st);
             nc_rmsnorm_bf16(d_zroute, l.latent_norm, d_znorm, Tc, LAT, EPS, st);
             nc_bf16_linear(cb, d_znorm, l.up, d_routed_out, Tc, H, LAT, st);
-            nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, Tc, H, R, EPS, st, pack.is_gguf, nullptr);
+            nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, Tc, H, R, EPS, st, pack.is_gguf, nullptr, glp.layer_ptr(l.lid), glp.rank, glp.alpha);
             qlin(l.sh_w1, d_ffn_in, Tc, d_shared_inter);
             qlin_act(l.sh_w2, d_shared_inter, Tc, d_shared_out);
             nc_wide_write(d_streams, d_routed_out, d_shared_out, l.f_write, l.f_ret, MAX_FORGET, Tc, H, R, st, pack.is_gguf);
@@ -4864,6 +4879,8 @@ void Engine::reset() {
             CK(cudaMemsetAsync(l.gdp.k_conv, 0, (size_t)DK * 3 * 2, st));
             CK(cudaMemsetAsync(l.gdp.v_conv, 0, (size_t)DV * 3 * 2, st));
             CK(cudaMemsetAsync(l.gdp.ssm, 0, (size_t)GDP_HEADS * GDP_V * GDP_QK * 4, st));
+        } else if (l.mixer == 2 && l.dsa.flat3) {
+            l.dsa.flat3->reset_async(st);
         }
     }
     CK(cudaStreamSynchronize(st));
@@ -5006,7 +5023,7 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
     bf16_linear(d_normed, d.wk, d_dsa_k, T, ATT_HD, H);
     bf16_linear(d_normed, d.wv, d_dsa_v, T, ATT_HD, H);
     bf16_linear(d_normed, d.idx_wk, d_idx_k, T, IDX_HD, H);
-    nc_kv_cache_append(d_dsa_k, d_dsa_v, d.kc, d.vc, p0, T, ATT_HD, st, kv_type);
+    nc_kv_cache_append(d_dsa_k, d_dsa_v, d.kc, d.vc, p0, T, ATT_HD, st, kv_type, d.flat3);
     nc_layernorm_bf16(d_idx_k, d.kn_w, d.kn_b, d_idx_kn, T, IDX_HD, DSA_EPS, st);
     nc_idx_k_cache_append(d_idx_kn, d.ikc, p0, T, IDX_HD, st);
     const int32_t* sparse = nullptr;
@@ -5056,7 +5073,7 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
             std::exit(2);
         }
         nc_mqa_attention(d_dsa_q, d.kc, d.vc, sparse, DSA_TOPK, d_dsa_o, d_split_o, d_split_ml, p0, T, ATT_HEADS, ATT_HD, st, nullptr,
-                         kv_type, nc_device_sm_version(0) >= 80);
+                         kv_type, nc_device_sm_version(0) >= 80, d.flat3);
     }
     pmark("dsa_mqa");
     if (sub_cb) sub_cb("dsa_o", d_dsa_o, (size_t)T * ATT_HEADS * ATT_HD * 2);
@@ -5084,7 +5101,7 @@ void Engine::forward(const int* ids, int T) {
     static const int dbgp = std::getenv("NCX_DBG_SKIP") ? std::atoi(std::getenv("NCX_DBG_SKIP")) : 0;  // timing probes: 4 = no GDP layers, 8 = no shared experts, 16 = no router/down/up of the routed branch
     static const int wstep_env = std::getenv("NCX_WIDE_STEP") ? std::atoi(std::getenv("NCX_WIDE_STEP")) : -1;
     const bool wstep_on = (wstep_env >= 0) ? (wstep_env != 0) : !pack.is_gguf;
-    const bool use_wstep = wstep_on && T <= 8 && R == 3 && (H & 3) == 0 && taps_dir.empty() && !tap_cb && !sub_cb && !fuse_decode_ok(T) && dbgp == 0 && !spec_on;
+    const bool use_wstep = !glp.loaded && wstep_on && T <= 8 && R == 3 && (H & 3) == 0 && taps_dir.empty() && !tap_cb && !sub_cb && !fuse_decode_ok(T) && dbgp == 0 && !spec_on;
     struct PendingWrite {
         const bf16* u0 = nullptr;
         const bf16* u1 = nullptr;
@@ -5108,7 +5125,7 @@ void Engine::forward(const int* ids, int T) {
     bool ffn_in_ready = false;
     auto mixer_body = [&](Layer& l, bool fuse_ffn_read) {
         if ((dbgp & 4) && l.mixer == 1) return;
-        if (!normed_ready) nc_wide_read_rmsnorm(d_streams, l.a_read, l.attn_norm, d_normed, T, H, R, EPS, st, pack.is_gguf, nullptr);
+        if (!normed_ready) nc_wide_read_rmsnorm(d_streams, l.a_read, l.attn_norm, d_normed, T, H, R, EPS, st, pack.is_gguf, nullptr, glp.layer_ptr(l.lid), glp.rank, glp.alpha);
         if (l.mixer == 1) run_gdp(l, T, true);
         else run_dsa(l.dsa, pos, T, true);
         if (rd_wait) CK(cudaStreamWaitEvent(st, ev_rd, 0));  // the routed branch has finished reading the streams
@@ -5136,7 +5153,7 @@ void Engine::forward(const int* ids, int T) {
     static const bool down_par_on = std::getenv("NCX_DOWN_PAR") ? std::atoi(std::getenv("NCX_DOWN_PAR")) != 0 : NCX_MEGA_DEFAULT;
     auto shared_early = [&](Layer& l) {
         if (!sh_early_on || fuse_decode_ok(T) || (dbgp & 8)) return;
-        if (!ffn_in_ready) nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, T, H, R, EPS, st, pack.is_gguf, nullptr);
+        if (!ffn_in_ready) nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, T, H, R, EPS, st, pack.is_gguf, nullptr, glp.layer_ptr(l.lid), glp.rank, glp.alpha);
         qlin(l.sh_w1, d_ffn_in, T, d_shared_inter);
         qlin_act(l.sh_w2, d_shared_inter, T, d_shared_out);
         sh_early_done = true;
@@ -5256,7 +5273,7 @@ void Engine::forward(const int* ids, int T) {
                     flush_wstep(l.sc_read, l.sc_norm, d_shortcut, nullptr, nullptr, nullptr);
                 }
             } else {
-                nc_wide_read_rmsnorm(d_streams, l.sc_read, l.sc_norm, d_shortcut, T, H, R, EPS, st, pack.is_gguf, nullptr);
+                nc_wide_read_rmsnorm(d_streams, l.sc_read, l.sc_norm, d_shortcut, T, H, R, EPS, st, pack.is_gguf, nullptr, glp.layer_ptr(l.lid), glp.rank, glp.alpha);
             }
             if (ov && down_par_on && !(dbgp & 16)) {  // sp-mega: the latent down projection only needs the shortcut: run it beside the router gate + top-k
                 dpar = true;
@@ -5348,7 +5365,7 @@ void Engine::forward(const int* ids, int T) {
         else if (l.mixer) mixer_body(l, fuse_mix_ffn);
         hts(2);
         if (l.ffn == 1) {
-            if (!ffn_in_ready) nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, T, H, R, EPS, st, pack.is_gguf, nullptr);
+            if (!ffn_in_ready) nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, T, H, R, EPS, st, pack.is_gguf, nullptr, glp.layer_ptr(l.lid), glp.rank, glp.alpha);
             qlin(l.d_w1, d_ffn_in, T, d_dense_inter);
             const bool fuse_dact = (T <= 8 && !l.d_w2.bf && !sub_cb);
             if (!fuse_dact) nc_clamped_relu2_inplace(d_dense_inter, (int64_t)T * 12288, CLAMP, st);
@@ -5364,7 +5381,7 @@ void Engine::forward(const int* ids, int T) {
             else nc_wide_write(d_streams, d_routed_out, d_shared_out, l.f_write, l.f_ret, MAX_FORGET, T, H, R, st, pack.is_gguf);
             hts(3);
         } else if (l.ffn == 2) {
-            if (!ffn_in_ready) nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, T, H, R, EPS, st, pack.is_gguf, nullptr);
+            if (!ffn_in_ready) nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, T, H, R, EPS, st, pack.is_gguf, nullptr, glp.layer_ptr(l.lid), glp.rank, glp.alpha);
             if (!(dbgp & 8)) qlin(l.sh_w1, d_ffn_in, T, d_shared_inter);
             if (sub_cb) { sub_cb("ffn_in", d_ffn_in, (size_t)T * H * 2); sub_cb("shared_inter", d_shared_inter, (size_t)T * IDIM * 2); }
             const bool late_write = defer_pool || peer || use_wstep;  // the routed output is produced after the shared expert (or deferred via wide_step)
@@ -5765,7 +5782,7 @@ int main(int argc, char** argv) {
 #if defined(STRATA_USE_HIP)
     if (cmd == "vmmtest") return ncx_vmmtest();  // elastic KV buffers: independence + kernel write / read-back
 #endif
-    std::string model, ids_s, prompts, out, taps, teacher_dir, dmtp_path, vision_pack, vision_mode = "auto", image_path, ids_file, gpu_ids_arg;
+    std::string model, ids_s, prompts, out, taps, teacher_dir, dmtp_path, glp_spec, vision_pack, vision_mode = "auto", image_path, ids_file, gpu_ids_arg;
     bool info_kv = false;
     bool vision_gpu = false;
     bool kv_arg_set = false;
@@ -5802,6 +5819,7 @@ int main(int argc, char** argv) {
         else if (a == "--out") out = nx();
         else if (a == "--teacher-dir") teacher_dir = nx();
         else if (a == "--dmtp5") dmtp_path = nx();
+        else if (a == "--glp") glp_spec = nx();
         else if (a == "--cpu-experts") cpu_experts_arg = std::atoi(nx().c_str());
         else if (a == "--prefix-cache") prefix_cache_arg = std::atoi(nx().c_str());
         else if (a == "--max-ckpts") max_ckpts_arg = std::atoi(nx().c_str());
@@ -5970,6 +5988,15 @@ int main(int argc, char** argv) {
     }
     e.tmax_explicit = tmax_arg_set;
     if (!e.load(model, ctx, tmax)) return 1;
+    if (!glp_spec.empty()) {
+        std::string gerr;
+        if (!e.glp.load(glp_spec, H, gerr)) {
+            std::fprintf(stderr, "[ncx] ERROR: GLP load failed: %s\n", gerr.c_str());
+            return 1;
+        }
+        std::fprintf(stderr, "[ncx] GLP v3 active: %s (layers=%d, rank=%d, dim=%d, alpha=%.3f, mode=%s; wide-read pre-RMSNorm; MTP/writes untouched)\n",
+                     e.glp.path.c_str(), e.glp.n_layers, e.glp.rank, e.glp.dim, e.glp.alpha, e.glp.mode.c_str());
+    }
     tmax = e.Tmax;  // propagate any tight-VRAM long-context Tmax clamp (e.g., 512 -> 256 at 128K, #11238)
     if (!dmtp_path.empty() && !e.load_dmtp(dmtp_path)) {
         std::fprintf(stderr, "[ncx] WARNING: drafter failed to load (%s); continuing without speculative drafting\n", dmtp_path.c_str());

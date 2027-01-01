@@ -43,7 +43,8 @@ void nc_embed_to_wide_streams(const __nv_bfloat16* emb_rows, float* streams,
 void nc_wide_read_rmsnorm(const float* streams, const float* d_read_param,
                           const __nv_bfloat16* norm_w, __nv_bfloat16* out,
                           int T, int H, int R, float eps, cudaStream_t stream,
-                          bool prebaked = false, uint8_t* out_act_q8 = nullptr);
+                          bool prebaked = false, uint8_t* out_act_q8 = nullptr,
+                          const float* glp_dirs = nullptr, int glp_rank = 0, float glp_alpha = 1.0f);
 
 void nc_wide_write(float* streams, const __nv_bfloat16* update,
                    const __nv_bfloat16* extra_update,
@@ -222,30 +223,34 @@ enum class NcKvType : uint8_t {
     BF16 = 0,
     Q8_0 = 1,
     Q4_0 = 2,
+    FLAT3 = 3,
 };
 
 inline size_t nc_kv_row_bytes(int head_dim, NcKvType kv_type) {
     switch (kv_type) {
-        case NcKvType::Q8_0: return (size_t)(head_dim / 32) * 34u;
-        case NcKvType::Q4_0: return (size_t)(head_dim / 32) * 18u;
+        case NcKvType::FLAT3: return (size_t)(head_dim / 2); // 128 B codes/tok (4 B half2 scale in Flat3LayerState)
+        case NcKvType::Q8_0:  return (size_t)(head_dim / 32) * 34u;
+        case NcKvType::Q4_0:  return (size_t)(head_dim / 32) * 18u;
         case NcKvType::BF16:
-        default:             return (size_t)head_dim * sizeof(uint16_t);
+        default:              return (size_t)head_dim * sizeof(uint16_t);
     }
 }
 
 inline const char* nc_kv_type_name(NcKvType kv_type) {
     switch (kv_type) {
-        case NcKvType::Q8_0: return "q8_0";
-        case NcKvType::Q4_0: return "q4_0";
+        case NcKvType::FLAT3: return "flat3";
+        case NcKvType::Q8_0:  return "q8_0";
+        case NcKvType::Q4_0:  return "q4_0";
         case NcKvType::BF16:
-        default:             return "bf16";
+        default:              return "bf16";
     }
 }
 
 void nc_kv_cache_append(const __nv_bfloat16* k, const __nv_bfloat16* v,
                         void* k_cache, void* v_cache,
                         int pos_start, int T, int head_dim, cudaStream_t stream,
-                        NcKvType kv_type = NcKvType::BF16);
+                        NcKvType kv_type = NcKvType::BF16,
+                        void* flat3_state = nullptr);
 
 void nc_idx_k_cache_append(const __nv_bfloat16* k_idx, __nv_bfloat16* idx_k_cache,
                            int pos_start, int T, int idx_dim, cudaStream_t stream);
@@ -266,7 +271,8 @@ void nc_mqa_attention(const __nv_bfloat16* q,
                       cudaStream_t stream,
                       uint8_t* out_act_q8 = nullptr,
                       NcKvType kv_type = NcKvType::BF16,
-                      bool use_tc = false);
+                      bool use_tc = false,
+                      const void* flat3_state = nullptr);
 
 // ---- Latent Shortcut MoE Router & Native CUDA MXFP4 / K-Quant / Strata S_K Routed Experts ----
 void nc_moe_router_topk(const float* router_logits, const float* router_biases,

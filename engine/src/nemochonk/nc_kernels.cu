@@ -2,6 +2,8 @@
 #include "nc_kernels.cuh"
 #include "strata/kernels/dp4a.hpp"
 #include "nc_pdl.cuh"
+#define NCX_FLAT3_IMPL 1
+#include "ncx/ncx_flat3.cuh"
 
 #if !defined(STRATA_USE_HIP)
 #include <mma.h>
@@ -231,7 +233,9 @@ __global__ void k_wide_read_rmsnorm_v4(const float* __restrict__ streams,
                                        __nv_bfloat16* __restrict__ out,
                                        int H, float eps, bool prebaked,
                                        uint8_t* __restrict__ out_act_q8,
-                                       size_t col_bytes, size_t dsz) {
+                                       size_t col_bytes, size_t dsz,
+                                       const float* __restrict__ glp_dirs,
+                                       int glp_rank, float glp_alpha) {
     const int t = blockIdx.x;
     const int tid = threadIdx.x; // 0..255
     const int H4 = H >> 2;       // 768 for Nano, 1408 for Flash
@@ -273,6 +277,60 @@ __global__ void k_wide_read_rmsnorm_v4(const float* __restrict__ streams,
             xr[k] = m;
             sumsq = fmaf(m.x, m.x, fmaf(m.y, m.y, fmaf(m.z, m.z, fmaf(m.w, m.w, sumsq))));
         }
+    }
+
+    if (glp_dirs != nullptr && glp_rank > 0 && glp_alpha != 0.0f) {
+        const int n_rank = (glp_rank <= 8) ? glp_rank : 8;
+        const int glane = tid & 31;
+        const int gwid  = tid >> 5;
+        __shared__ float s_glp_dot[8][8];
+        __shared__ float s_glp_coeff[8];
+        for (int r = 0; r < n_rank; ++r) {
+            const float4* u4 = reinterpret_cast<const float4*>(glp_dirs + (int64_t)r * H);
+            float d = 0.0f;
+            #pragma unroll
+            for (int k = 0; k < 6; ++k) {
+                const int i = tid + k * 256;
+                if (i < H4) {
+                    const float4 u = u4[i];
+                    const float4 m = xr[k];
+                    d = fmaf(m.x, u.x, fmaf(m.y, u.y, fmaf(m.z, u.z, fmaf(m.w, u.w, d))));
+                }
+            }
+            d = warp_reduce_sum(d);
+            if (glane == 0) s_glp_dot[r][gwid] = d;
+        }
+        __syncthreads();
+        if (gwid == 0 && glane < n_rank) {
+            float tot = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) tot += s_glp_dot[glane][w];
+            s_glp_coeff[glane] = glp_alpha * tot;
+        }
+        __syncthreads();
+        sumsq = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 6; ++k) {
+            const int i = tid + k * 256;
+            if (i < H4) {
+                float4 m = xr[k];
+                for (int r = 0; r < n_rank; ++r) {
+                    const float4 u = reinterpret_cast<const float4*>(glp_dirs + (int64_t)r * H)[i];
+                    const float c = s_glp_coeff[r];
+                    m.x = fmaf(-c, u.x, m.x);
+                    m.y = fmaf(-c, u.y, m.y);
+                    m.z = fmaf(-c, u.z, m.z);
+                    m.w = fmaf(-c, u.w, m.w);
+                }
+                m.x = d_bf16_round(m.x);
+                m.y = d_bf16_round(m.y);
+                m.z = d_bf16_round(m.z);
+                m.w = d_bf16_round(m.w);
+                xr[k] = m;
+                sumsq = fmaf(m.x, m.x, fmaf(m.y, m.y, fmaf(m.z, m.z, fmaf(m.w, m.w, sumsq))));
+            }
+        }
+        __syncthreads();
     }
 
     sumsq = warp_reduce_sum(sumsq);
@@ -358,14 +416,16 @@ __global__ void k_wide_read_rmsnorm(const float* __restrict__ streams,
 void nc_wide_read_rmsnorm(const float* streams, const float* d_read_param,
                           const __nv_bfloat16* norm_w, __nv_bfloat16* out,
                           int T, int H, int R, float eps, cudaStream_t stream, bool prebaked,
-                          uint8_t* out_act_q8) {
+                          uint8_t* out_act_q8,
+                          const float* glp_dirs, int glp_rank, float glp_alpha) {
     if (R == 3 && (H & 3) == 0 && H <= 6144) {
         const bool fuse_q8 = (out_act_q8 != nullptr && T <= 6 && (H & 127) == 0);
         ncpdl::launch(k_wide_read_rmsnorm_v4, dim3(T), dim3(256), 0, stream,
             streams, d_read_param, norm_w, out, H, eps, prebaked,
             fuse_q8 ? out_act_q8 : nullptr,
             fuse_q8 ? nc_act_img_col_bytes(H) : 0,
-            fuse_q8 ? nc_act_img_dsz(H) : 0);
+            fuse_q8 ? nc_act_img_dsz(H) : 0,
+            glp_dirs, glp_rank, glp_alpha);
     } else {
         k_wide_read_rmsnorm<<<T, 256, 0, stream>>>(streams, d_read_param, norm_w, out, H, R, eps, prebaked);
         if (out_act_q8 != nullptr && T <= 6) nc_quant_bf16_to_act_img(out, out_act_q8, T, H, stream);
@@ -2630,8 +2690,15 @@ __global__ void k_kv_cache_append_q4_0(const __nv_bfloat16* __restrict__ k,
 void nc_kv_cache_append(const __nv_bfloat16* k, const __nv_bfloat16* v,
                         void* k_cache, void* v_cache,
                         int pos_start, int T, int head_dim, cudaStream_t stream,
-                        NcKvType kv_type) {
+                        NcKvType kv_type, void* flat3_state) {
     if (T <= 0) return;
+    if (kv_type == NcKvType::FLAT3) {
+        ncx::flat3::launch_flat3_append(
+            k, v, k_cache, v_cache,
+            reinterpret_cast<ncx::flat3::Flat3LayerState*>(flat3_state),
+            pos_start, T, stream);
+        return;
+    }
     if (kv_type == NcKvType::BF16) {
         int64_t total = (int64_t)T * head_dim;
         k_kv_cache_append<<<(int)((total + 255) / 256), 256, 0, stream>>>(
@@ -3513,9 +3580,30 @@ void nc_mqa_attention(const __nv_bfloat16* q,
                       cudaStream_t stream,
                       uint8_t* out_act_q8,
                       NcKvType kv_type,
-                      bool use_tc) {
+                      bool use_tc,
+                      const void* flat3_state) {
     int max_kv = sparse_idx ? topk : (pos_start + T);
     const int K_tot = n_heads * head_dim;
+    if (kv_type == NcKvType::FLAT3) {
+        int n_splits = 1;
+        if (T <= 8) n_splits = 32;
+        else if (T == 1 && max_kv >= 512) n_splits = 32;
+        else if (T <= 4 && max_kv >= 256) n_splits = 16;
+        else if (T <= 6 && max_kv >= 256) n_splits = 8;
+        else if (T <= 16 && max_kv >= 512) n_splits = 4;
+        const bool fuse_q8 = (out_act_q8 != nullptr && T == 1);
+        ncx::flat3::launch_flat3_attn(
+            q, k_cache, v_cache,
+            reinterpret_cast<const ncx::flat3::Flat3LayerState*>(flat3_state),
+            sparse_idx, topk, out, split_out_scratch, split_ml_scratch,
+            pos_start, T, n_heads, n_splits, stream);
+        if (n_splits > 1) {
+            k_mqa_attn_merge<<<T * n_heads, 256, 0, stream>>>(
+                split_out_scratch, split_ml_scratch, out, n_splits,
+                fuse_q8 ? out_act_q8 : nullptr, K_tot, fuse_q8 ? nc_act_img_dsz(K_tot) : 0);
+        }
+        return;
+    }
 #if !defined(STRATA_USE_HIP)
     if (use_tc && kv_type == NcKvType::BF16 && head_dim == 256 && (n_heads & 15) == 0 &&
         T > 8 && out_act_q8 == nullptr) {

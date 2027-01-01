@@ -68,7 +68,16 @@ struct NcxCkpt {
     // checkpoint only needs the hidden of its last token. mtp_ok == the MTP cells cover exactly [0, toks.size()-1) when it was saved.
     bool mtp_ok = false;
     std::vector<uint16_t> hprev;
+    bool flat3_ok = false;
+    std::vector<uint8_t> flat3_hot; // per DSA layer: k_sink, v_sink, k_win, v_win, mu_k, mu_v, mu_lock
 };
+
+static size_t ncx_flat3_hot_layer_bytes() {
+    using ncx::flat3::kMaxSinks;
+    using ncx::flat3::kHotWinCap;
+    using ncx::flat3::kHeadDim;
+    return (size_t)kMaxSinks * kHeadDim * 4 + (size_t)kHotWinCap * kHeadDim * 4 + (size_t)kHeadDim * 8 + sizeof(int32_t);
+}
 
 static size_t ncx_ckpt_layer_bytes() { return (size_t)(DQ + DK + DV) * 3 * 2 + (size_t)GDP_HEADS * GDP_V * GDP_QK * 4; }
 
@@ -91,6 +100,34 @@ static void ncx_ckpt_save(Engine& e, NcxCkpt& c) {
         c.hprev.resize((size_t)H);
         CK(cudaMemcpyAsync(c.hprev.data(), e.mtp.h_prev, (size_t)H * 2, cudaMemcpyDeviceToHost, e.st));
     } else c.hprev.clear();
+    if (e.kv_type == NcKvType::FLAT3) {
+        using namespace ncx::flat3;
+        const size_t sb = (size_t)kMaxSinks * kHeadDim * 2;
+        const size_t wb = (size_t)kHotWinCap * kHeadDim * 2;
+        const size_t mb = (size_t)kHeadDim * 4;
+        const size_t lb = ncx_flat3_hot_layer_bytes();
+        size_t n_dsa = 0;
+        for (const auto& l : e.L) if (l.mixer == 2 && l.dsa.flat3) ++n_dsa;
+        c.flat3_hot.resize(n_dsa * lb);
+        size_t foff = 0;
+        for (const auto& l : e.L) {
+            if (l.mixer != 2 || !l.dsa.flat3) continue;
+            const auto* f = l.dsa.flat3;
+            uint8_t* b = c.flat3_hot.data() + foff;
+            CK(cudaMemcpyAsync(b, f->k_sink, sb, cudaMemcpyDeviceToHost, e.st)); b += sb;
+            CK(cudaMemcpyAsync(b, f->v_sink, sb, cudaMemcpyDeviceToHost, e.st)); b += sb;
+            CK(cudaMemcpyAsync(b, f->k_win,  wb, cudaMemcpyDeviceToHost, e.st)); b += wb;
+            CK(cudaMemcpyAsync(b, f->v_win,  wb, cudaMemcpyDeviceToHost, e.st)); b += wb;
+            CK(cudaMemcpyAsync(b, f->mu_k,   mb, cudaMemcpyDeviceToHost, e.st)); b += mb;
+            CK(cudaMemcpyAsync(b, f->mu_v,   mb, cudaMemcpyDeviceToHost, e.st)); b += mb;
+            CK(cudaMemcpyAsync(b, f->mu_lock, sizeof(int32_t), cudaMemcpyDeviceToHost, e.st));
+            foff += lb;
+        }
+        c.flat3_ok = (n_dsa > 0);
+    } else {
+        c.flat3_ok = false;
+        c.flat3_hot.clear();
+    }
     CK(cudaStreamSynchronize(e.st));
 }
 
@@ -110,6 +147,27 @@ static void ncx_ckpt_restore(Engine& e, const NcxCkpt& c) {
         e.mtp.mpos = (int)c.toks.size() - 1;
         e.mtp.mpos_lo = std::min(e.mtp.mpos, std::max(e.mtp.mpos_lo, e.mtp.ring_max_written - e.mtp.W_mtp));
     }
+    if (e.kv_type == NcKvType::FLAT3 && c.flat3_ok && !c.flat3_hot.empty()) {
+        using namespace ncx::flat3;
+        const size_t sb = (size_t)kMaxSinks * kHeadDim * 2;
+        const size_t wb = (size_t)kHotWinCap * kHeadDim * 2;
+        const size_t mb = (size_t)kHeadDim * 4;
+        const size_t lb = ncx_flat3_hot_layer_bytes();
+        size_t foff = 0;
+        for (auto& l : e.L) {
+            if (l.mixer != 2 || !l.dsa.flat3) continue;
+            auto* f = l.dsa.flat3;
+            const uint8_t* b = c.flat3_hot.data() + foff;
+            CK(cudaMemcpyAsync(f->k_sink, b, sb, cudaMemcpyHostToDevice, e.st)); b += sb;
+            CK(cudaMemcpyAsync(f->v_sink, b, sb, cudaMemcpyHostToDevice, e.st)); b += sb;
+            CK(cudaMemcpyAsync(f->k_win,  b, wb, cudaMemcpyHostToDevice, e.st)); b += wb;
+            CK(cudaMemcpyAsync(f->v_win,  b, wb, cudaMemcpyHostToDevice, e.st)); b += wb;
+            CK(cudaMemcpyAsync(f->mu_k,   b, mb, cudaMemcpyHostToDevice, e.st)); b += mb;
+            CK(cudaMemcpyAsync(f->mu_v,   b, mb, cudaMemcpyHostToDevice, e.st)); b += mb;
+            CK(cudaMemcpyAsync(f->mu_lock, b, sizeof(int32_t), cudaMemcpyHostToDevice, e.st));
+            foff += lb;
+        }
+    }
     CK(cudaStreamSynchronize(e.st));
     e.pos = (int)c.toks.size();
 }
@@ -128,21 +186,22 @@ struct NcxParkedConv {
     std::vector<NcxImgSig> imgs;
     std::vector<NcxCkpt> ckpts;
     std::vector<uint8_t> dsa_kv;  // per DSA layer: kc [saved_len, kv_rb], vc [saved_len, kv_rb], ikc [saved_len, IDX_HD * 2]
+    std::vector<uint8_t> dsa_flat3_sig; // per DSA layer: k_sig [saved_len], v_sig [saved_len] (half2)
     std::vector<uint8_t> mtp_ring;  // Fast Partial-MTP bounded INT8 KV ring (kc_i8, vc_i8, ks_f32, vs_f32)
     int saved_len = 0;
     int prompt_len = 0;  // token length of the turn's prompt so thinking-turn follow-ups supersede prior snapshots (#10551)
     int mtp_mpos = 0, mtp_mpos_lo = 0, mtp_ring_max = 0, mtp_w = 0;
     uint64_t used = 0;
     size_t total_bytes() const {
-        size_t bytes = dsa_kv.size() + mtp_ring.size() + toks.size() * sizeof(int);
-        for (const auto& c : ckpts) bytes += c.blob.size() + c.hprev.size() * 2 + c.toks.size() * sizeof(int);
+        size_t bytes = dsa_kv.size() + dsa_flat3_sig.size() + mtp_ring.size() + toks.size() * sizeof(int);
+        for (const auto& c : ckpts) bytes += c.blob.size() + c.flat3_hot.size() + c.hprev.size() * 2 + c.toks.size() * sizeof(int);
         return bytes;
     }
 };
 
 static size_t ncx_dsa_kv_layer_bytes(const Engine& e, int len) {
     const size_t kv_rb = nc_kv_row_bytes(ATT_HD, e.kv_type);
-    return (size_t)len * (2 * kv_rb + (size_t)IDX_HD * 2);
+    return (size_t)len * (2 * kv_rb + (size_t)IDX_HD * 2 + (e.kv_type == NcKvType::FLAT3 ? (size_t)8 : (size_t)0));
 }
 
 static size_t ncx_mtp_ring_bytes(const Engine& e) {
@@ -158,15 +217,16 @@ static size_t ncx_park_need_bytes(const Engine& e, int len, const std::vector<in
     bool has_end = false;
     bool need_mtp = false;
     for (const auto& c : cks) {
+        if (e.kv_type == NcKvType::FLAT3 && !c.flat3_ok) continue;
         if (c.toks.size() < 16 || c.toks.size() > (size_t)len) continue;
         if (ncx_lcp(c.toks, live, c.toks.size()) < c.toks.size() || !ncx_imgs_match_live(c.imgs, live_imgs)) continue;
-        bytes += c.blob.size() + c.hprev.size() * 2 + c.toks.size() * sizeof(int);
+        bytes += c.blob.size() + c.flat3_hot.size() + c.hprev.size() * 2 + c.toks.size() * sizeof(int);
         if (c.toks.size() == (size_t)len) has_end = true;
         if (c.mtp_ok) need_mtp = true;
     }
     const bool mtp_valid = e.mtp.loaded && e.mtp.mpos == len - 1 && len > 1;
     if (!has_end) {
-        bytes += ncx_ckpt_layer_bytes() * 32 + (size_t)len * sizeof(int);
+        bytes += ncx_ckpt_layer_bytes() * 32 + (e.kv_type == NcKvType::FLAT3 ? (size_t)8 * ncx_flat3_hot_layer_bytes() : (size_t)0) + (size_t)len * sizeof(int);
         if (mtp_valid) { need_mtp = true; bytes += (size_t)H * 2; }
     }
     if (mtp_valid && need_mtp) bytes += ncx_mtp_ring_bytes(e);
@@ -182,6 +242,7 @@ static void ncx_park_save(Engine& e, NcxParkedConv& p, const std::vector<int>& l
     p.ckpts.clear();
     bool has_end = false;
     for (const auto& c : cks) {
+        if (e.kv_type == NcKvType::FLAT3 && !c.flat3_ok) continue;
         if (c.toks.size() < 16 || c.toks.size() > (size_t)len) continue;
         if (ncx_lcp(c.toks, p.toks, c.toks.size()) < c.toks.size() || !ncx_imgs_match_live(c.imgs, live_imgs)) continue;
         p.ckpts.push_back(c);
@@ -203,12 +264,22 @@ static void ncx_park_save(Engine& e, NcxParkedConv& p, const std::vector<int>& l
     const size_t lb = kc_b + vc_b + ikc_b;
     p.dsa_kv.resize(n_dsa * lb);
     size_t off = 0;
+    const size_t sig_b = (size_t)len * sizeof(__half2);
+    if (e.kv_type == NcKvType::FLAT3) p.dsa_flat3_sig.resize(n_dsa * 2 * sig_b);
+    else p.dsa_flat3_sig.clear();
+    size_t soff = 0;
     for (const auto& l : e.L) {
         if (l.mixer != 2) continue;
         uint8_t* b = p.dsa_kv.data() + off;
         CK(cudaMemcpyAsync(b, l.dsa.kc, kc_b, cudaMemcpyDeviceToHost, e.st));
         CK(cudaMemcpyAsync(b + kc_b, l.dsa.vc, vc_b, cudaMemcpyDeviceToHost, e.st));
         CK(cudaMemcpyAsync(b + kc_b + vc_b, l.dsa.ikc, ikc_b, cudaMemcpyDeviceToHost, e.st));
+        if (e.kv_type == NcKvType::FLAT3 && l.dsa.flat3) {
+            uint8_t* sb = p.dsa_flat3_sig.data() + soff;
+            CK(cudaMemcpyAsync(sb, l.dsa.flat3->k_sig, sig_b, cudaMemcpyDeviceToHost, e.st));
+            CK(cudaMemcpyAsync(sb + sig_b, l.dsa.flat3->v_sig, sig_b, cudaMemcpyDeviceToHost, e.st));
+            soff += 2 * sig_b;
+        }
         off += lb;
     }
     const bool mtp_valid = e.mtp.loaded && e.mtp.mpos == len - 1 && len > 1 && e.mtp.kc_i8 != nullptr;
@@ -258,12 +329,22 @@ static bool ncx_park_restore(Engine& e, const NcxParkedConv& p, const NcxCkpt& c
     const size_t copy_ikc_b = (size_t)pc * IDX_HD * 2;
     size_t h2d_bytes = 0;
     size_t off = 0;
+    const size_t saved_sig_b = (size_t)p.saved_len * sizeof(__half2);
+    const size_t copy_sig_b = (size_t)pc * sizeof(__half2);
+    size_t soff = 0;
     for (auto& l : e.L) {
         if (l.mixer != 2) continue;
         const uint8_t* b = p.dsa_kv.data() + off;
         CK(cudaMemcpyAsync(l.dsa.kc, b, copy_kc_b, cudaMemcpyHostToDevice, e.st));
         CK(cudaMemcpyAsync(l.dsa.vc, b + saved_kc_b, copy_vc_b, cudaMemcpyHostToDevice, e.st));
         CK(cudaMemcpyAsync(l.dsa.ikc, b + saved_kc_b + saved_vc_b, copy_ikc_b, cudaMemcpyHostToDevice, e.st));
+        if (e.kv_type == NcKvType::FLAT3 && l.dsa.flat3 && !p.dsa_flat3_sig.empty()) {
+            const uint8_t* sb = p.dsa_flat3_sig.data() + soff;
+            CK(cudaMemcpyAsync(l.dsa.flat3->k_sig, sb, copy_sig_b, cudaMemcpyHostToDevice, e.st));
+            CK(cudaMemcpyAsync(l.dsa.flat3->v_sig, sb + saved_sig_b, copy_sig_b, cudaMemcpyHostToDevice, e.st));
+            h2d_bytes += 2 * copy_sig_b;
+            soff += 2 * saved_sig_b;
+        }
         h2d_bytes += copy_kc_b + copy_vc_b + copy_ikc_b;
         off += saved_lb;
     }
@@ -279,7 +360,7 @@ static bool ncx_park_restore(Engine& e, const NcxParkedConv& p, const NcxCkpt& c
         h2d_bytes += p.mtp_ring.size();
     }
     ncx_ckpt_restore(e, ck);
-    h2d_bytes += ck.blob.size() + (ck.mtp_ok ? ck.hprev.size() * 2 : 0);
+    h2d_bytes += ck.blob.size() + ck.flat3_hot.size() + (ck.mtp_ok ? ck.hprev.size() * 2 : 0);
     h2d_bytes_out = h2d_bytes;
     return true;
 }
@@ -730,6 +811,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         }
         if (prefix_cache) {
             for (auto& c : cks) {
+                if (e.kv_type == NcKvType::FLAT3 && !c.flat3_ok) continue;
                 const size_t pc = c.toks.size();
                 if (pc >= ids.size()) continue;
                 if (ncx_lcp(c.toks, ids, pc) < pc) continue;
@@ -739,6 +821,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             if (conv_on) {
                 for (auto& pp : parked) {
                     for (auto& c : pp->ckpts) {
+                        if (e.kv_type == NcKvType::FLAT3 && !c.flat3_ok) continue;
                         const size_t pc = c.toks.size();
                         if (pc >= ids.size()) continue;
                         if (ncx_lcp(c.toks, ids, pc) < pc) continue;
