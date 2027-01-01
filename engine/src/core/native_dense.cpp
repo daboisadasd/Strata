@@ -12,8 +12,8 @@
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/native_mmvq.hpp"
-#ifdef STRATA_Q4_LITE
 #include "strata/artifact/dequant.hpp"
+#ifdef STRATA_Q4_LITE
 #include "strata/kernels/gdn_pairing.hpp"
 #endif
 #include "strata/platform/memory.hpp"
@@ -363,7 +363,6 @@ bool is_2d_shape(const std::vector<uint64_t>& shape) {
     return shape.size() >= 2 &&
            std::all_of(shape.begin() + 2, shape.end(), [](uint64_t d) { return d == 1; });
 }
-#ifdef STRATA_Q4_LITE
 // #12320: iq_pack.py --direct-native skips the 4 merged Qwen4 tensors (attn_qkv_gate, ssm_beta_alpha,
 // hc_attn_down_inject, hc_ffn_down_inject) from index.txt, while gguf_reader.hpp splits them on load into
 // 8 canonical tensors. Recognize those 8 split canonical tensors when absent from table.table_ so
@@ -471,7 +470,6 @@ bool qwen4_split_tensor_to_bf16(const strata::GgufFile& gguf, const strata::Tens
     err = "native dense: unsupported GGUF type " + std::to_string(tensor.type) + " for split tensor " + tensor.name;
     return false;
 }
-#endif
 // #4741: a native-eligible projection a pack keeps unquantized (BF16, GGUF type 30; Heretic v2 IQ4_NL has its layer-0 attn_gate so)
 // has no native kernel.  Its siblings are Q8_0, so it is served as Q8_0 made from the file's BF16 values (ggml's rounding), and
 // the dispatchers that need a native projection find one.  The pack's BF16 copy stays where it is.
@@ -537,8 +535,12 @@ struct Pending {
 bool NativeDense::served_names(const std::vector<std::string>& shards, bool include_ple_key,
                                std::set<std::string>& out, std::string& err) {
     try {
+        std::unique_ptr<strata::GgufFile> meta_shard;
         for (const auto& path : shards) {
-            strata::GgufFile gguf(path);
+            auto gguf_ptr = std::make_unique<strata::GgufFile>(path);
+            if (!meta_shard) meta_shard = std::move(gguf_ptr);
+            else gguf_ptr->split_qwen4_merged(meta_shard.get());
+            const strata::GgufFile& gguf = gguf_ptr ? *gguf_ptr : *meta_shard;
             for (const auto& tensor : gguf.tensors())
                 if (eligible(tensor, include_ple_key) && strata::kernels::native_mmvq_supported(tensor.type) &&
                     is_2d_shape(tensor.shape))
@@ -600,20 +602,16 @@ bool NativeDense::weight_bytes_for(const std::vector<std::string>& shards, Weigh
                         if (found != table.table_.end() && found->second.ne0 % 32 == 0 &&
                             tensor.shape[0] == (uint64_t) found->second.ne0 && tensor.shape[1] == (uint64_t) found->second.ne1)
                             total += price_matrix((uint64_t) found->second.ne0 / 32 * 34 * (uint64_t) found->second.ne1);
-#ifdef STRATA_Q4_LITE
                         else if (found == table.table_.end() && is_qwen4_direct_split_bf16(tensor.name) &&
                                  tensor.shape[0] % 32 == 0)
                             total += price_matrix((uint64_t) tensor.shape[0] / 32 * 34 * (uint64_t) tensor.shape[1]);
-#endif
                     }
                 }
-#ifdef STRATA_Q4_LITE
                 if (is_qwen4_direct_split_bf16(tensor.name) && is_2d_shape(tensor.shape) && in_stage(tensor.name) &&
                     table.table_.find(tensor.name) == table.table_.end() && seen.insert(tensor.name).second) {
                     total += price_matrix(tensor.shape[0] * tensor.shape[1] * sizeof(uint16_t));
                     continue;
                 }
-#endif
                 if (!eligible(tensor, include_ple_key)) continue;
                 if (tensor.name.rfind("blk.", 0) == 0 && tensor.name.find("ple") == std::string::npos) {   // `load` takes the PLE key on every stage
                     const long l = std::strtol(tensor.name.c_str() + 4, nullptr, 10);
@@ -622,7 +620,6 @@ bool NativeDense::weight_bytes_for(const std::vector<std::string>& shards, Weigh
                 if (!seen.insert(tensor.name).second) continue;
                 auto found = table.table_.find(tensor.name);
                 if (found == table.table_.end()) {
-#ifdef STRATA_Q4_LITE
                     if (is_qwen4_direct_split_quant(tensor.name) && is_2d_shape(tensor.shape) &&
                         tensor.shape[0] > 0 && tensor.shape[0] <= INT_MAX &&
                         tensor.shape[1] > 0 && tensor.shape[1] <= INT_MAX) {
@@ -635,10 +632,11 @@ bool NativeDense::weight_bytes_for(const std::vector<std::string>& shards, Weigh
                         total += price_matrix(bytes);
                         if (arena_packed_copy(tensor, (int) tensor.shape[0], (int) tensor.shape[1]))
                             total += price_matrix(bytes);
+#ifdef STRATA_Q4_LITE
                         separate += alloc_bytes(packed_k_bytes(tensor, (int) tensor.shape[0], (int) tensor.shape[1]));
+#endif
                         continue;
                     }
-#endif
                     err = "native dense: tensor absent from canonical table: " + tensor.name;
                     return false;
                 }
@@ -784,8 +782,12 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         DevicePtr arena_own;
         if (arena_on) {
             std::set<std::string> p_seen, p_hc_seen;
+            std::unique_ptr<strata::GgufFile> p_meta_shard;
             for (const auto& path : shards) {
-                strata::GgufFile gguf(path);
+                auto gguf_ptr = std::make_unique<strata::GgufFile>(path);
+                if (!p_meta_shard) p_meta_shard = std::move(gguf_ptr);
+                else gguf_ptr->split_qwen4_merged(p_meta_shard.get());
+                const strata::GgufFile& gguf = gguf_ptr ? *gguf_ptr : *p_meta_shard;
                 for (const auto& tensor : gguf.tensors()) {
                     if (eligible(tensor, include_ple_key) && !outside(tensor.name) &&
                         (in_range(tensor.name) || tensor.name.find("ple") != std::string::npos) &&
@@ -815,13 +817,16 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                                 }
                             }
                         }
-#ifdef STRATA_Q4_LITE
                         else if (is_qwen4_direct_split_quant(tensor.name) && is_2d_shape(tensor.shape) &&
                                  tensor.shape[0] > 0 && tensor.shape[0] <= INT_MAX &&
                                  tensor.shape[1] > 0 && tensor.shape[1] <= INT_MAX) {
+#ifdef STRATA_Q4_LITE
                             const Tp2SliceSpec tsp = tp2_slice_for(tensor.name, (int64_t) tensor.shape[0], (int64_t) tensor.shape[1], tp2_r);
                             const int64_t p_ne0 = tsp.sliced ? tsp.new_ne0 : (int64_t) tensor.shape[0];
                             const int64_t p_ne1 = tsp.sliced ? tsp.new_ne1 : (int64_t) tensor.shape[1];
+#else
+                            const int64_t p_ne0 = (int64_t) tensor.shape[0], p_ne1 = (int64_t) tensor.shape[1];
+#endif
                             if (tensor.type == 30 && p_ne0 % 32 == 0) {
                                 const uint64_t q8b = (uint64_t) p_ne0 / 32 * 34 * (uint64_t) p_ne1;
                                 if (!arena.plan_add(q8b)) { err = "native dense arena overflow"; return false; }
@@ -833,9 +838,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                                 }
                             }
                         }
-#endif
                     }
-#ifdef STRATA_Q4_LITE
                     if (is_qwen4_direct_split_bf16(tensor.name) && !outside(tensor.name) && in_range(tensor.name) &&
                         is_2d_shape(tensor.shape) && table.table_.find(tensor.name) == table.table_.end() &&
                         p_seen.insert(tensor.name).second) {
@@ -849,13 +852,16 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
 #endif
                             ;
                         if (!skip_bf16_for_hc_q8) {
+#ifdef STRATA_Q4_LITE
                             const Tp2SliceSpec tsp = tp2_slice_for(tensor.name, (int64_t) tensor.shape[0], (int64_t) tensor.shape[1], tp2_r);
                             const uint64_t sb = (uint64_t) (tsp.sliced ? tsp.new_ne0 : (int64_t) tensor.shape[0]) *
                                                 (uint64_t) (tsp.sliced ? tsp.new_ne1 : (int64_t) tensor.shape[1]) * sizeof(uint16_t);
+#else
+                            const uint64_t sb = (uint64_t) tensor.shape[0] * (uint64_t) tensor.shape[1] * sizeof(uint16_t);
+#endif
                             if (!arena.plan_add(sb)) { err = "native dense arena overflow"; return false; }
                         }
                     }
-#endif
                     if (hc_q8_env() && hc_q8_name(tensor.name) && is_2d_shape(tensor.shape)) {
                         const bool f32_inj = hc_q8_inject_env() && tensor.type == 0 && tensor.name.ends_with("_inject.weight");
 #if defined(STRATA_USE_HIP)
@@ -869,13 +875,11 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                                 const uint64_t hb = (uint64_t) found->second.ne0 / 32 * 34 * (uint64_t) found->second.ne1;
                                 if (!arena.plan_add(hb)) { err = "native dense arena overflow"; return false; }
                             }
-#ifdef STRATA_Q4_LITE
                             else if (found == table.table_.end() && is_qwen4_direct_split_bf16(tensor.name) &&
                                      tensor.shape[0] % 32 == 0) {
                                 const uint64_t hb = tensor.shape[0] / 32 * 34 * tensor.shape[1];
                                 if (!arena.plan_add(hb)) { err = "native dense arena overflow"; return false; }
                             }
-#endif
                         }
                     }
                 }
@@ -932,8 +936,12 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             }
             return st;
         };
+        std::unique_ptr<strata::GgufFile> load_meta_shard;
         for (const auto& path : shards) {
-            strata::GgufFile gguf(path);
+            auto gguf_ptr = std::make_unique<strata::GgufFile>(path);
+            if (!load_meta_shard) load_meta_shard = std::move(gguf_ptr);
+            else gguf_ptr->split_qwen4_merged(load_meta_shard.get());
+            const strata::GgufFile& gguf = gguf_ptr ? *gguf_ptr : *load_meta_shard;
             const auto* count = gguf.get("split.count");
             const auto* number = gguf.get("split.no");
             const auto* tensors = gguf.get("split.tensors.count");
@@ -998,7 +1006,6 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     strata::platform::advise_willneed(gguf.tensor_data(tensor), bytes);
             }
             for (const auto& tensor : gguf.tensors()) {
-#ifdef STRATA_Q4_LITE
                 // #12320: synthesize and upload missing BF16 split Qwen4 tensors (ssm_beta/alpha, hc_*_down/inject)
                 // omitted by iq_pack.py --direct-native so layer.cpp and hc_q8 find them in table.table_.
                 if (is_qwen4_direct_split_bf16(tensor.name) && !outside(tensor.name) && in_range(tensor.name) &&
@@ -1030,8 +1037,9 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     }
                     std::vector<uint16_t> bf16;
                     if (!qwen4_split_tensor_to_bf16(gguf, tensor, bf16, err)) return false;
-                    const Tp2SliceSpec tsp = tp2_slice_for(tensor.name, (int64_t) tensor.shape[0], (int64_t) tensor.shape[1], tp2_r);
                     int64_t out_ne0 = (int64_t) tensor.shape[0], out_ne1 = (int64_t) tensor.shape[1];
+#ifdef STRATA_Q4_LITE
+                    const Tp2SliceSpec tsp = tp2_slice_for(tensor.name, (int64_t) tensor.shape[0], (int64_t) tensor.shape[1], tp2_r);
                     if (tsp.sliced) {
                         std::vector<uint8_t> sl = tp2_slice_bytes(bf16.data(), 30, out_ne0, out_ne1, tsp);
                         bf16.resize(sl.size() / sizeof(uint16_t));
@@ -1039,6 +1047,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                         out_ne0 = tsp.new_ne0;
                         out_ne1 = tsp.new_ne1;
                     }
+#endif
                     const uint64_t bytes = (uint64_t) bf16.size() * sizeof(uint16_t);
                     void* data_ptr = nullptr;
                     DevicePtr data;
@@ -1062,7 +1071,6 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     allocated += arena_on ? dense_arena_align_up(bytes) : alloc_bytes(bytes);
                     continue;
                 }
-#endif
                 if (!eligible(tensor, include_ple_key) || outside(tensor.name)) continue;
                 if (!in_range(tensor.name) && tensor.name.find("ple") == std::string::npos) continue;
                 if (!seen.insert(tensor.name).second) {
@@ -1070,7 +1078,6 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 }
                 auto found = table.table_.find(tensor.name);
                 if (found == table.table_.end()) {
-#ifdef STRATA_Q4_LITE
                     if (is_qwen4_direct_split_quant(tensor.name) && is_2d_shape(tensor.shape) &&
                         tensor.shape[0] > 0 && tensor.shape[0] <= INT_MAX &&
                         tensor.shape[1] > 0 && tensor.shape[1] <= INT_MAX) {
@@ -1085,7 +1092,6 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                         wr.code_bits = tensor.type == 30 ? 0 : 8;
                         found = table.table_.emplace(tensor.name, wr).first;
                     } else
-#endif
                     {
                         err = "native dense: tensor absent from canonical table: " + tensor.name;
                         return false;

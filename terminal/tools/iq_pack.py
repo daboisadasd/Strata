@@ -292,10 +292,16 @@ MERGED_DIRECT_SUFFIXES = (
 )
 
 
-def _skip_direct_native(name: str) -> bool:
+def _skip_direct_native(name: str, trunk_layers: int | None = None) -> bool:
     """C4 (#11090): tensors skipped from dense.bin when indexing an original unsplit Qwen4 GGUF directly
-    (the CUDA/HIP/SYCL loader splits merged tensors on load; blk.40 is the optional MTP draft block)."""
-    return name.startswith("blk.40.") or name.endswith(MERGED_DIRECT_SUFFIXES)
+    (the CUDA/HIP/SYCL loader splits merged tensors on load; blocks >= trunk_layers are optional MTP draft blocks)."""
+    if name.endswith(MERGED_DIRECT_SUFFIXES):
+        return True
+    if trunk_layers is not None and name.startswith("blk."):
+        parts = name.split(".")
+        if len(parts) >= 2 and parts[1].isdigit() and int(parts[1]) >= trunk_layers:
+            return True
+    return False
 
 
 def index_standalone(src, out, model: Model, compat_bf16: bool = False, *, direct_native: bool = False) -> int:
@@ -305,11 +311,15 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False, *, direc
         print("this GGUF uses llama.cpp's merged tensors (attn_qkv_gate / ssm_beta_alpha / hc_*_down_inject); "
               "write the trunk view with terminal/tools/qwen4_split_gguf.py and pack that file")
         return 1
+    meta0 = model.files[0].metadata
+    n_mtp = int(meta0.get("qwen4exp.nextn_predict_layers", 0) or 0)
+    bc = meta0.get("qwen4exp.block_count")
+    trunk_layers = (int(bc) - n_mtp) if (bc is not None and n_mtp > 0) else None
     todo, problems = [], []
     for name, (g, t, mm, p) in model.where.items():
         if is_expert(t.name) or t.name in NOT_IN_PACK:
             continue
-        if direct_native and _skip_direct_native(t.name):
+        if direct_native and _skip_direct_native(t.name, trunk_layers):
             continue
         if len(t.shape) > 3:
             print("tensor %s has %d dimensions; the index holds three" % (t.name, len(t.shape)))
@@ -719,7 +729,7 @@ def main() -> int:
 
     g = G.GGUFFile(src)
     mm = np.memmap(src, dtype=np.uint8, mode="r")
-    model = Model(src, single_shard=a.direct_native)
+    model = Model(src, single_shard=(a.direct_native and int(g.metadata.get("split.count", 1)) <= 1))
     if len(model.paths) > 1:
         print("model shards: " + ", ".join(p.name for p in model.paths))
     # ---- the expert table first: a model that cannot be packed is refused before any file of the pack changes

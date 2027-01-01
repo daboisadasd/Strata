@@ -593,12 +593,14 @@ private:
     // merged tensor: the directory is rewritten to name the parts, and no weight is copied.  The result is the directory
     // tools/qwen4_split_gguf.py writes into a trunk view (the draft layer's own tensors are left out; tools/qwen4_direct.py
     // maps them).  A file without merged tensors - a trunk view, every other model - is not touched.
-    void split_qwen4_merged() {
-        const MetaValue* arch = get("general.architecture");
+public:
+    void split_qwen4_merged(const GgufFile* meta_src = nullptr) {
+        const GgufFile& m = meta_src ? *meta_src : *this;
+        const MetaValue* arch = m.get("general.architecture");
         if (!arch || arch->s != "qwen4exp") return;
         const std::string p = "qwen4exp.";
         const auto num = [&](const char* k) -> uint64_t {
-            const MetaValue* v = get(p + k);
+            const MetaValue* v = m.get(p + k);
             return v && v->is_num() ? v->u : 0;
         };
         const auto is_merged = [](const std::string& n) {
@@ -647,15 +649,18 @@ private:
             }
         }
         tensors_ = std::move(out);
-        meta_[p + "block_count"].u = trunk;
-        meta_.erase(p + "nextn_predict_layers");
-        for (const char* k : {"attention.compress_ratios", "attention.recurrent_layers"}) {
-            const auto it = meta_.find(p + k);
-            if (it == meta_.end() || it->second.type != MetaType::ARRAY || it->second.count <= trunk) continue;
-            it->second.count = trunk;
-            if (it->second.items.size() > trunk) it->second.items.resize((size_t)trunk);
+        if (!meta_src) {
+            meta_[p + "block_count"].u = trunk;
+            meta_.erase(p + "nextn_predict_layers");
+            for (const char* k : {"attention.compress_ratios", "attention.recurrent_layers"}) {
+                const auto it = meta_.find(p + k);
+                if (it == meta_.end() || it->second.type != MetaType::ARRAY || it->second.count <= trunk) continue;
+                it->second.count = trunk;
+                if (it->second.items.size() > trunk) it->second.items.resize((size_t)trunk);
+            }
         }
     }
+private:
 
     std::string path_;
     const uint8_t* base_ = nullptr;
@@ -703,6 +708,7 @@ public:
         if (paths.empty()) throw std::runtime_error("GGUF: a model needs at least one shard");
         for (const auto& p : paths) shards_.push_back(std::make_unique<GgufFile>(p));
         validate_split();
+        for (size_t i = 1; i < shards_.size(); ++i) shards_[i]->split_qwen4_merged(shards_[0].get());
         for (size_t i = 0; i < shards_.size(); ++i)
             for (const auto& t : shards_[i]->tensors()) {
                 const auto ins = index_.emplace(t.name, std::make_pair(i, &t));
