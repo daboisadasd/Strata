@@ -1,0 +1,24 @@
+// include/strata/core/geometries/agnes31_pro.hpp - Agnes-3.1-Pro (qwen4exp): hidden 2560, 56 layers, 24:2 heads, 48 GDN value heads, 512 experts top-10, ff 640, hc low rank 320.
+#pragma once
+
+namespace strata::core {
+
+inline constexpr const char* kGeometryName = "agnes31_pro";
+inline constexpr ModelGeometry kCompiledGeometry = [] {
+    ModelGeometry g;
+    g.n_embd = 2560;
+    g.n_layers = 56;
+    g.n_head = 24;
+    g.n_head_kv = 2;
+    g.ssm_v_heads = 48;
+    g.ssm_conv_channels = 2 * g.ssm_state_size * g.ssm_k_heads + g.ssm_state_size * g.ssm_v_heads;
+    g.ssm_value_dim = g.ssm_state_size * g.ssm_v_heads;
+    g.hc_lr = 320;
+    g.n_expert = 512;
+    g.n_expert_used = 10;
+    g.n_ff = 640;
+    g.n_ff_shexp = 640;
+    return g;
+}();
+
+}  // namespace strata::core
