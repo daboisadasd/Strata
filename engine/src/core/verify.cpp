@@ -8753,7 +8753,10 @@ bool Verifier::run_tree16(int T, const strata::spec::TreePlan16& tree, int64_t p
     if (!strata::core::r9700_q4_active() && !strata::core::kqp_draft_active() && !strata::core::rtx30_q4_active() && !strata::spec::df2_tree16_cal_enabled()) {
         err = "verify: run_tree16 requires STRATA_R9700_Q4=1 on gfx1201, STRATA_KQP_CUDA=1 on CUDA, STRATA_RTX30_Q4=1 on sm_86, or STRATA_DF2_TREE16_CAL=1 on CUDA";
 #elif defined(STRATA_RTX30_CUDA)
-    if (!strata::core::r9700_q4_active() && !strata::core::kqp_draft_active() && !strata::core::rtx30_q4_active()) {
+    const char* _ub_e = std::getenv("STRATA_UBTREE");
+    const char* _kq_e = std::getenv("STRATA_KQP_CUDA");
+    const bool _ub_or_kqp = (_ub_e && _ub_e[0] != '\0' && _ub_e[0] != '0') || (_kq_e && _kq_e[0] != '\0' && _kq_e[0] != '0');
+    if (!strata::core::r9700_q4_active() && !strata::core::kqp_draft_active() && !strata::core::rtx30_q4_active() && !_ub_or_kqp) {
         err = "verify: run_tree16 requires STRATA_R9700_Q4=1 on gfx1201, STRATA_KQP_CUDA=1 on CUDA or STRATA_RTX30_Q4=1 on sm_86";
 #else  // not STRATA_RTX30_CUDA: the base text
     if (!strata::core::r9700_q4_active() && !strata::core::kqp_draft_active()) {
@@ -8859,7 +8862,10 @@ bool Verifier::commit_tree16(const int32_t* path, int n_keep, std::string& err) 
     if (!strata::core::r9700_q4_active() && !strata::core::kqp_draft_active() && !strata::core::rtx30_q4_active() && !strata::spec::df2_tree16_cal_enabled()) {
         err = "verify: commit_tree16 requires STRATA_R9700_Q4=1 on gfx1201, STRATA_KQP_CUDA=1 on CUDA, STRATA_RTX30_Q4=1 on sm_86, or STRATA_DF2_TREE16_CAL=1 on CUDA";
 #elif defined(STRATA_RTX30_CUDA)
-    if (!strata::core::r9700_q4_active() && !strata::core::kqp_draft_active() && !strata::core::rtx30_q4_active()) {
+    const char* _ub_e = std::getenv("STRATA_UBTREE");
+    const char* _kq_e = std::getenv("STRATA_KQP_CUDA");
+    const bool _ub_or_kqp = (_ub_e && _ub_e[0] != '\0' && _ub_e[0] != '0') || (_kq_e && _kq_e[0] != '\0' && _kq_e[0] != '0');
+    if (!strata::core::r9700_q4_active() && !strata::core::kqp_draft_active() && !strata::core::rtx30_q4_active() && !_ub_or_kqp) {
         err = "verify: commit_tree16 requires STRATA_R9700_Q4=1 on gfx1201, STRATA_KQP_CUDA=1 on CUDA or STRATA_RTX30_Q4=1 on sm_86";
 #else  // not STRATA_RTX30_CUDA: the base text
     if (!strata::core::r9700_q4_active() && !strata::core::kqp_draft_active()) {
